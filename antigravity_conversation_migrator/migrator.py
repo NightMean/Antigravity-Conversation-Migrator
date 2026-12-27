@@ -118,8 +118,15 @@ def folder_name(uri: str) -> str:
     return urllib.parse.unquote(uri.rstrip("/").split("/")[-1])
 
 def is_projects_root(uri: str) -> bool:
-    """True for a folder that holds projects, such as C:/Projects."""
+    """True for a folder that holds projects, such as My-Projects."""
     return folder_name(uri).lower().endswith("projects")
+
+def is_missing_on_present_drive(uri: str) -> bool:
+    """True when a folder does not exist although its drive or share is available."""
+    path = uri_to_path(uri)
+    if not path or not Path(path).is_absolute():
+        return False
+    return Path(Path(path).anchor).is_dir() and not Path(path).is_dir()
 
 def list_project_folders(base: Path) -> Dict[str, Path]:
     """Maps the lowercase name of each visible subfolder to its path."""
@@ -481,46 +488,32 @@ class Migrator:
         # 2. Establish project IDs (map each canonical workspace to a unique project ID)
         ws_to_pid = {}
         claimed_pids = set()
+        configured_pids = set()
 
         # A. Read authoritative existing project JSON files from ~/.gemini/config/projects
         if self.paths.config_projects_dir.exists():
             for pfile in sorted(self.paths.config_projects_dir.glob("*.json")):
                 if pfile.name == "outside-of-project.json":
                     continue
+                configured_pids.add(pfile.stem)
                 try:
-                    with open(pfile, "r", encoding="utf-8") as f:
-                        pdata = json.load(f)
-                    p_id = pdata.get("id")
-                    name = pdata.get("name", "")
-                    res = pdata.get("projectResources", {}).get("resources", [])
-                    uri = None
-                    if res:
-                        uri = res[0].get("folderUri") or res[0].get("gitFolder", {}).get("folderUri")
+                    p_id, name, uri = self._read_project_config(pfile)
+                except (OSError, ValueError) as e:
+                    self._note(self.warnings, f"Ignored project config {pfile.name}: {e}")
+                    continue
+                if not p_id or not uri:
+                    continue
 
-                    is_bogus = False
-                    if not uri or len(name) <= 1:
-                        is_bogus = True
-                    elif uri.startswith("file:///"):
-                        clean_fs = urllib.parse.unquote(uri[8:])
-                        if len(clean_fs) >= 2 and clean_fs[1] in (':', '%'):
-                            p_path = Path(clean_fs)
-                            if not p_path.exists() or not p_path.is_dir():
-                                is_bogus = True
-
-                    if is_bogus:
-                        if not dry_run:
-                            try:
-                                pfile.unlink(missing_ok=True)
-                            except Exception:
-                                pass
-                        continue
-
-                    if uri and p_id:
-                        canon = canonicalize_workspace_uri(uri)
-                        ws_to_pid.setdefault(canon, p_id)
-                        claimed_pids.add(p_id)
-                except Exception:
-                    pass
+                # Looks for a moved folder first, so that a project keeps its ID on another drive.
+                canon = canonicalize_workspace_uri(uri)
+                if len(name) == 1 and is_missing_on_present_drive(canon):
+                    configured_pids.discard(pfile.stem)
+                    if not dry_run:
+                        self._set_aside_config(pfile)
+                    continue
+                configured_pids.add(p_id)
+                ws_to_pid.setdefault(canon, p_id)
+                claimed_pids.add(p_id)
 
         # B. Preserve established native 2.0 projects from database without collision
         for cid, title, preview, ws_json, pid, raw in all_convs:
@@ -593,19 +586,15 @@ class Migrator:
             except Exception as e:
                 self._note(self.errors, f"Sidebar order not updated, {self.paths.ag2_app_storage.name} is not readable: {e}")
 
-        updated_order = list(current_order)
-        # Ensure all active project IDs exist in projectsOrder
-        all_active_pids = set(ws_to_pid.values())
-        for pid_val in all_active_pids:
-            if pid_val and pid_val != "outside-of-project" and pid_val not in updated_order:
-                updated_order.append(pid_val)
-
-        # Count conversations per project to prune any empty ghost projects
         conv_counts = defaultdict(int)
         for pid_val in [*assigned_pids.values(), *(ws_to_pid[ws] for ws in detected_ws_map.values() if ws)]:
             conv_counts[pid_val] += 1
 
-        updated_order = [p for p in updated_order if conv_counts.get(p, 0) > 0]
+        # Remove only ghost entries, which have neither a config file nor chats
+        updated_order = [p for p in current_order if p in configured_pids or conv_counts.get(p)]
+        for pid_val in ws_to_pid.values():
+            if conv_counts.get(pid_val) and pid_val not in updated_order:
+                updated_order.append(pid_val)
 
         # 4. Update conversations
         convs_assigned = 0
@@ -691,7 +680,7 @@ class Migrator:
                     self._note(self.errors, f"Could not update {self.paths.ag2_agyhub_pb.name}: {e}")
 
             # Update app_storage.json projectsOrder
-            if order_readable:
+            if order_readable and updated_order != current_order:
                 try:
                     with open(self.paths.ag2_app_storage, "r", encoding="utf-8") as f:
                         st_data = json.load(f)
@@ -705,6 +694,29 @@ class Migrator:
             "convs_assigned": convs_assigned,
             "total_sidebar_projects": len(updated_order),
         }
+
+    @staticmethod
+    def _read_project_config(pfile: Path) -> Tuple[str, str, str]:
+        """Returns (id, name, folder URI) of a project config. Missing values are empty."""
+        pdata = json.loads(pfile.read_text(encoding="utf-8"))
+        if not isinstance(pdata, dict):
+            raise ValueError(f"expected an object, found {type(pdata).__name__}")
+        resources = (pdata.get("projectResources") or {}).get("resources") or [{}]
+        first = resources[0]
+        uri = first.get("folderUri") or (first.get("gitFolder") or {}).get("folderUri")
+        return pdata.get("id") or "", pdata.get("name") or "", uri or ""
+
+    def _set_aside_config(self, pfile: Path) -> None:
+        """Moves the config of a ghost project to a backup folder, where 2.0 does not read it."""
+        backup_dir = self.paths.config_projects_dir.with_name(f"projects.backup_{self.backup_stamp}")
+        try:
+            backup_dir.mkdir(exist_ok=True)
+            os.replace(pfile, backup_dir / pfile.name)
+        except OSError as e:
+            self._note(self.errors, f"Could not move project config {pfile.name}: {e}")
+            return
+        if backup_dir not in self.backup_files:
+            self.backup_files.append(backup_dir)
 
     @staticmethod
     def _read_unbound_metadata(conn: sqlite3.Connection) -> Optional[bytes]:

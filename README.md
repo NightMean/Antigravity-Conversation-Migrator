@@ -70,7 +70,8 @@ All directions copy missing chats only. When you continue a chat in one applicat
 - Generates authoritative project configuration files in `~/.gemini/config/projects/<project_id>.json` with `folderUri` and Git repository metadata required by the 2.0 language server.
 - Derives stable, deterministic `UUIDv5` identifiers from folder paths, ensuring repeated migrations never duplicate projects.
 - Injects the `project_id` into Protobuf Field 18 of conversation summary blobs and updates `projectsOrder` in `app_storage.json`.
-- Validates candidate subprojects against physical directories on disk, preventing name truncation and pruning stale or ghost project entries.
+- Validates candidate subprojects against physical directories on disk, preventing name truncation.
+- Removes ghost projects: a config with a one-character name whose folder is missing on an available drive moves to `~/.gemini/config/projects.backup_YYYYMMDD_HHMMSS/`. All other configs stay. The sidebar order loses only entries that have neither a config file nor chats.
 - Preserves workspace-free conversations strictly under "outside of project", ensuring general chat history remains intact.
 - Assigns only chats that have no project. A chat that already belongs to a project keeps it, and every chat keeps its list of folders.
 
@@ -184,8 +185,8 @@ Before writing any changes, the tool generates timestamped backups in the respec
 | `conversation_summaries.db` | `conversation_summaries.db.backup_YYYYMMDD_HHMMSS` | Preserves 2.0 SQLite conversation index |
 | `agyhub_summaries_proto.pb` | `agyhub_summaries_proto.pb.backup_YYYYMMDD_HHMMSS` | Preserves 2.0 binary Protobuf search index |
 | `app_storage.json` | `app_storage.json.backup_YYYYMMDD_HHMMSS` | Preserves 2.0 workspace and project list |
-
 | `conversations/*.db` | `trajectory_metadata.backup_YYYYMMDD_HHMMSS.jsonl` in `~/.gemini/antigravity/` | Preserves the original metadata of each chat file that gets a project ID |
+| `config/projects/*.json` | `config/projects.backup_YYYYMMDD_HHMMSS/` | Preserves the configs of removed ghost projects |
 
 The tool does not copy complete chat files, because they can need many gigabytes. It only changes the metadata record of a chat, and saves that record first. Files that the tool adds, such as copied chats and new project configs, have no backup.
 
@@ -194,7 +195,8 @@ The tool does not copy complete chat files, because they can need many gigabytes
 1. Close Antigravity.
 2. Delete `state.vscdb-wal`, `state.vscdb-shm`, `conversation_summaries.db-wal`, and `conversation_summaries.db-shm` beside the databases that you restore. Otherwise SQLite applies newer changes to the restored file and can damage it.
 3. Replace each file with its backup: remove the `.backup_YYYYMMDD_HHMMSS` suffix.
-4. To restore the chat metadata, run this script with the path of the `.jsonl` file:
+4. Move the project configs from `projects.backup_YYYYMMDD_HHMMSS` back to `~/.gemini/config/projects/`.
+5. To restore the chat metadata, run this script with the path of the `.jsonl` file:
 
 ```python
 import base64, json, pathlib, sqlite3, sys

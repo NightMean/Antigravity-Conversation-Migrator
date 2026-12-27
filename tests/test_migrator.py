@@ -1,4 +1,5 @@
 import functools
+import os
 import unittest
 from unittest import mock
 import tempfile
@@ -13,6 +14,12 @@ from antigravity_conversation_migrator.proto import encode_field, get_cascade_me
 
 INDEX_KEY = "antigravityUnifiedStateSync.trajectorySummaries"
 RECENT_KEY = "history.recentlyOpenedPathsList"
+
+real_is_dir = Path.is_dir
+
+def absent_drive_is_dir(path):
+    """Simulates a machine without drive B:."""
+    return path.drive.lower() != "b:" and real_is_dir(path)
 
 class TestMigrator(unittest.TestCase):
     def setUp(self):
@@ -324,22 +331,38 @@ class TestMigrator(unittest.TestCase):
         self.assertNotIn(stored["unassigned"][1], ("", "outside-of-project", "native-1", "native-2"))
         self.assertEqual([r["conversations_assigned"] for r in results], [2, 0])
 
-    def test_bogus_project_configs_pruned(self):
-        # Create a bogus project JSON in config_projects_dir
-        self.paths.config_projects_dir.mkdir(parents=True, exist_ok=True)
-        bogus_file = self.paths.config_projects_dir / "bogus-id.json"
-        with open(bogus_file, "w", encoding="utf-8") as f:
-            json.dump({
-                "id": "bogus-id",
-                "name": "r",
-                "projectResources": {"resources": [{"folderUri": "file:///f%3A/Projects/Google_Antigravity_Projects/r"}]}
-            }, f)
+    def test_only_ghost_project_configs_are_set_aside(self):
+        root = self.tmp_path.resolve()
+        (root / "Moved-App").mkdir()
+        absent_drive = "file:///b%3A/Work/r" if os.name == "nt" else "file:///q%3A/Work/r"
+        configs = {
+            "ghost": ("r", (root / "r").as_uri()),
+            "missing-folder": ("Deleted App", (root / "Deleted-App").as_uri()),
+            "absent-drive": ("r", absent_drive),
+            "renamed": ("Moved App", (root / "Moved_App").as_uri()),
+            "no-folder": ("CLI", None),
+        }
+        self.paths.config_projects_dir.mkdir(parents=True)
+        for pid, (name, uri) in configs.items():
+            data = {"id": pid, "name": name, "projectResources": {"resources": [{"folderUri": uri}]} if uri else {}}
+            (self.paths.config_projects_dir / f"{pid}.json").write_text(json.dumps(data), encoding="utf-8")
+        (self.paths.config_projects_dir / "unreadable.json").write_text("{", encoding="utf-8")
+        order = ["no-folder", "ghost", "unknown", "missing-folder", "unreadable"]
+        self.paths.ag2_app_storage.write_text(json.dumps({"projectsOrder": json.dumps(order)}), encoding="utf-8")
+        with closing(sqlite3.connect(self.paths.ag2_conv_db)) as conn:
+            conn.execute("UPDATE conversation_summaries SET workspace_uris = ?", (json.dumps([(root / "Moved-App").as_uri()]),))
+            conn.commit()
 
         migrator = Migrator(paths=self.paths)
-        migrator.migrate_ide_to_2(dry_run=False)
+        with mock.patch.object(Path, "is_dir", absent_drive_is_dir):
+            result = migrator.migrate_ide_to_2()
 
-        # Verify bogus file was pruned
-        self.assertFalse(bogus_file.exists())
+        kept = {p.stem for p in self.paths.config_projects_dir.iterdir()}
+        self.assertEqual(kept, {*configs, "unreadable"} - {"ghost"})
+        self.assertEqual([p.name for p in migrator.backup_files[0].iterdir()], ["ghost.json"])
+        self.assertEqual(result["new_projects_promoted"], 0)
+        stored = json.loads(json.loads(self.paths.ag2_app_storage.read_text(encoding="utf-8"))["projectsOrder"])
+        self.assertEqual(stored, ["no-folder", "missing-folder", "unreadable", "renamed"])
 
     def test_project_config_json_generation(self):
         migrator = Migrator(paths=self.paths)
