@@ -60,7 +60,7 @@ Antigravity 2.0 introduces an entirely redesigned storage architecture and proje
 ### Bidirectional Migration & Synchronization
 - **IDE to 2.0 (`ide-to-2`)**: Copies legacy IDE conversation files into 2.0, assigns indexed conversations to projects, updates the binary search index, and registers workspaces. The migrator does not create rows in `conversation_summaries.db`. Antigravity 2.0 owns that index, and the result shows chats without a row as "Copied, not yet indexed by 2.0". If 2.0 indexes them later, run the migration again to assign their projects.
 - **Chats-Only Mode (`--chats-only`)**: Migrates conversation sessions, transcripts, and histories without promoting workspaces to First-Class Project entities or editing project registries. Chats remain unassigned under "outside of project".
-- **2.0 to IDE (`2-to-ide`)**: Backports conversations and sessions created in Antigravity 2.0 into the IDE's `state.vscdb` Protobuf schema, enabling complete portability back to 1.x.
+- **2.0 to IDE (`2-to-ide`)**: Backports conversations and sessions created in Antigravity 2.0 into the IDE's `state.vscdb` Protobuf schema, enabling complete portability back to 1.x. It also repairs entries that version 0.7.0 wrote in a form that the IDE cannot read.
 - **Two-Way Synchronization (`both`)**: Copies the chats that are missing on each side without creating duplicate conversation entries.
 
 All directions copy missing chats only. When you continue a chat in one application after the migration, the copy in the other application does not change. The result counts these chats as "On both sides but different (kept)".

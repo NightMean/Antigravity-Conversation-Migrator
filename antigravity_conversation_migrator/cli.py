@@ -170,6 +170,7 @@ def run_directions(migrator: Migrator, direction: str, dry_run: bool, chats_only
         print(f"      Brain session transcripts copied:  {res['copied_brain_dirs']}")
         print(f"      WorkspaceStorage caches copied:    {res['copied_workspace_storage']}")
         print(f"      New conversations indexed in IDE:  {res['indexed_in_ide']}")
+        print(f"      Unreadable IDE entries repaired:   {res['repaired_in_ide']}")
 
 def print_status_report(paths: AntigravityPaths):
     migrator = Migrator(paths=paths)

@@ -21,7 +21,7 @@ def _read_varint(buf: bytes, offset: int) -> Tuple[int, int]:
             return val, offset
     raise ValueError("Invalid protobuf data: varint longer than 10 bytes")
 
-def _iter_proto_fields(buf: bytes) -> Iterator[Tuple[int, int, Any, int, int]]:
+def iter_proto_fields(buf: bytes) -> Iterator[Tuple[int, int, Any, int, int]]:
     """Yields (field_number, wire_type, value, start, end) for each top-level field."""
     offset = 0
     while offset < len(buf):
@@ -51,7 +51,7 @@ def decode_proto_fields(buf: bytes) -> List[Tuple[int, int, Any]]:
     Varints decode to int; all other wire types decode to their raw bytes.
     Raises ValueError on malformed input: a partial result would lose fields when re-encoded.
     """
-    return [(fn, wire, val) for fn, wire, val, _, _ in _iter_proto_fields(buf)]
+    return [(fn, wire, val) for fn, wire, val, _, _ in iter_proto_fields(buf)]
 
 def encode_varint(val: int) -> bytes:
     """Encodes an integer into standard protobuf varint bytes."""
@@ -88,7 +88,7 @@ def add_or_replace_field(raw_blob: bytes, fn: int, wire: int, data: Any) -> byte
     new_field_bytes = encode_field(fn, wire, data)
     out = bytearray()
     replaced = False
-    for cur_fn, _, _, start, end in _iter_proto_fields(raw_blob):
+    for cur_fn, _, _, start, end in iter_proto_fields(raw_blob):
         if cur_fn != fn:
             out.extend(raw_blob[start:end])
         elif not replaced:

@@ -173,6 +173,25 @@ class TestMigrator(unittest.TestCase):
         added = encode_field(1, 2, encode_field(1, 2, "conv-1234") + encode_field(2, 2, encode_field(1, 2, summary)))
         self.assertEqual(merged, existing + added)
 
+    def test_unreadable_ide_entry_is_repaired(self):
+        def entry(cid, payload):
+            return encode_field(1, 2, encode_field(1, 2, cid) + encode_field(2, 2, payload))
+
+        raw = encode_field(1, 2, "Test Chat Title")
+        readable = entry("readable", encode_field(1, 2, base64.b64encode(encode_field(1, 2, "IDE title"))))
+        # A field length in a longer form than needed shows whether other entries are re-encoded.
+        tail = entry("no-row", raw) + b"\x4a\x81\x00z"
+        self.write_item(self.paths.ide_vscdb, INDEX_KEY, base64.b64encode(readable + entry("conv-1234", raw) + tail).decode())
+        with closing(sqlite3.connect(self.paths.ag2_conv_db)) as conn:
+            conn.execute("INSERT INTO conversation_summaries (conversation_id, raw_summary) VALUES ('readable', ?)", (raw,))
+            conn.commit()
+
+        results = [Migrator(paths=self.paths).migrate_2_to_ide() for _ in range(2)]
+
+        self.assertEqual([(r["indexed_in_ide"], r["repaired_in_ide"]) for r in results], [(0, 1), (0, 0)])
+        repaired = entry("conv-1234", encode_field(1, 2, base64.b64encode(raw)))
+        self.assertEqual(base64.b64decode(self.read_item(self.paths.ide_vscdb, INDEX_KEY)), readable + repaired + tail)
+
     def test_damaged_target_data_is_not_overwritten(self):
         damaged = base64.b64encode(encode_field(1, 2, "entry")[:-1]).decode()
         self.write_item(self.paths.ide_vscdb, INDEX_KEY, damaged)

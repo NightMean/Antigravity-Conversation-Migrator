@@ -28,6 +28,7 @@ from .proto import (
     decode_proto_fields,
     encode_field,
     encode_varint,
+    iter_proto_fields,
     add_or_replace_field,
     set_cascade_metadata_project_id,
     get_cascade_metadata_project_id,
@@ -87,11 +88,15 @@ def parse_uris(ws_json: Optional[str]) -> List[str]:
         return []
     return [u for u in uris if isinstance(u, str) and u] if isinstance(uris, list) else []
 
-def decode_base64_proto(value: Any) -> List[Tuple[int, int, Any]]:
-    """Decodes a Base64 protobuf value of state.vscdb. Raises ValueError when it is damaged."""
+def decode_base64(value: Any) -> bytes:
+    """Decodes a Base64 value of state.vscdb. Raises ValueError when it is damaged."""
     if isinstance(value, str):
         value = value.encode("ascii")
-    return decode_proto_fields(base64.b64decode(value.strip(), validate=True))
+    return base64.b64decode(value.strip(), validate=True)
+
+def decode_base64_proto(value: Any) -> List[Tuple[int, int, Any]]:
+    """Decodes a Base64 protobuf value of state.vscdb. Raises ValueError when it is damaged."""
+    return decode_proto_fields(decode_base64(value))
 
 def entry_key(entry: Any) -> Optional[str]:
     """Returns the key (field 1) of a serialized map entry, or None when it has none."""
@@ -102,6 +107,21 @@ def entry_key(entry: Any) -> Optional[str]:
     except (ValueError, TypeError):
         pass
     return None
+
+def has_readable_summary(entry: bytes) -> bool:
+    """True when field 2 of an IDE index entry holds {1: Base64 protobuf}, the only form that the IDE reads."""
+    try:
+        for fn, wire, val in decode_proto_fields(entry):
+            if fn == 2 and wire == 2:
+                texts = [text for sub_fn, sub_wire, text in decode_proto_fields(val) if sub_fn == 1 and sub_wire == 2]
+                if not texts:
+                    return False
+                decode_base64_proto(texts[-1])
+                return True
+    except ValueError:
+        return False
+    # Without field 2 there is nothing that an earlier version wrote.
+    return True
 
 def recent_entry_key(entry: Any) -> str:
     """Identifies an item of recentlyOpenedPathsList. A multi-root workspace item is an object."""
@@ -776,6 +796,7 @@ class Migrator:
             "copied_brain_dirs": 0,
             "copied_workspace_storage": 0,
             "indexed_in_ide": 0,
+            "repaired_in_ide": 0,
         }
 
         # 1. Copy raw files from 2.0 back to IDE
@@ -795,12 +816,11 @@ class Migrator:
             if not required.exists():
                 self._note(self.warnings, f"{required.name} was not found. Chat files were copied, but the IDE index was not updated.")
         if self.paths.ag2_conv_db.exists() and self.paths.ide_vscdb.exists():
-            indexed = self._sync_ag2_db_into_ide_vscdb(dry_run=dry_run)
-            results["indexed_in_ide"] = indexed
+            results["indexed_in_ide"], results["repaired_in_ide"] = self._sync_ag2_db_into_ide_vscdb(dry_run=dry_run)
 
         return results
 
-    def _sync_ag2_db_into_ide_vscdb(self, dry_run: bool = False) -> int:
+    def _sync_ag2_db_into_ide_vscdb(self, dry_run: bool = False) -> Tuple[int, int]:
         """Reads conversations from 2.0 database and merges them into IDE state.vscdb."""
         with closing(sqlite3.connect(sqlite_readonly_uri(self.paths.ag2_conv_db), uri=True)) as conn_ag2:
             ag2_convs = dict(conn_ag2.execute("SELECT conversation_id, raw_summary FROM conversation_summaries WHERE raw_summary IS NOT NULL"))
@@ -808,34 +828,55 @@ class Migrator:
         with closing(sqlite3.connect(self.paths.ide_vscdb if not dry_run else sqlite_readonly_uri(self.paths.ide_vscdb), uri=dry_run)) as conn_ide:
             return self._merge_ide_index(conn_ide, ag2_convs, dry_run)
 
-    def _merge_ide_index(self, conn_ide: sqlite3.Connection, ag2_convs: Dict[str, bytes], dry_run: bool) -> int:
-        """Appends missing conversations to the IDE index. Existing entries stay byte for byte."""
+    def _merge_ide_index(self, conn_ide: sqlite3.Connection, ag2_convs: Dict[str, bytes], dry_run: bool) -> Tuple[int, int]:
+        """
+        Appends missing conversations to the IDE index and repairs entries that the IDE cannot read.
+        All other entries stay byte for byte. Returns (added, repaired).
+        """
         index_key = "antigravityUnifiedStateSync.trajectorySummaries"
         value = self._read_item(conn_ide, index_key)
         try:
-            fields = decode_base64_proto(value) if value else []
+            index = decode_base64(value) if value else b""
+            fields = list(iter_proto_fields(index))
         except ValueError as e:
             self._note(self.errors, f"The conversation index of Antigravity IDE is damaged and was left unchanged: {e}")
-            return 0
+            return 0, 0
 
-        known = {entry_key(val) for fn, _, val in fields if fn == 1}
-        merged = bytearray(base64.b64decode(value) if value else b"")
-        new_count = 0
-        for cid, raw_sum in ag2_convs.items():
-            if cid in known or not raw_sum:
-                continue
+        def wrapped_summary(cid: str) -> Optional[bytes]:
+            """The IDE stores each summary as Base64 text inside a wrapper message."""
+            raw_sum = ag2_convs.get(cid)
+            if not raw_sum:
+                return None
             try:
                 decode_proto_fields(raw_sum)
             except ValueError as e:
                 self._note(self.warnings, f"Skipped {cid}: its stored summary is damaged ({e}).")
-                continue
-            new_count += 1
-            # The IDE stores each summary as Base64 text inside a wrapper message.
-            wrapper = encode_field(1, 2, base64.b64encode(raw_sum))
-            merged.extend(encode_field(1, 2, encode_field(1, 2, cid) + encode_field(2, 2, wrapper)))
+                return None
+            return encode_field(1, 2, base64.b64encode(raw_sum))
 
-        if not dry_run and new_count > 0:
+        merged = bytearray()
+        known = set()
+        added = repaired = 0
+        for fn, _, val, start, end in fields:
+            entry = index[start:end]
+            if fn == 1:
+                cid = entry_key(val)
+                known.add(cid)
+                # Version 0.7.0 stored the summary without Base64 and wrapper.
+                wrapper = wrapped_summary(cid) if cid and not has_readable_summary(val) else None
+                if wrapper:
+                    entry = encode_field(1, 2, add_or_replace_field(val, 2, 2, wrapper))
+                    repaired += 1
+            merged.extend(entry)
+
+        for cid in ag2_convs:
+            wrapper = wrapped_summary(cid) if cid not in known else None
+            if wrapper:
+                merged.extend(encode_field(1, 2, encode_field(1, 2, cid) + encode_field(2, 2, wrapper)))
+                added += 1
+
+        if not dry_run and (added or repaired):
             self._write_item(conn_ide, index_key, base64.b64encode(merged).decode("ascii"))
             conn_ide.commit()
 
-        return new_count
+        return added, repaired
