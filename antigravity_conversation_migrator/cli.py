@@ -150,6 +150,7 @@ def run_directions(migrator: Migrator, direction: str, dry_run: bool, chats_only
         print("\n  --> IDE -> 2.0 Results:")
         print(f"      New raw conversation files copied: {res['copied_conv_files']}")
         print(f"      Brain session transcripts copied:  {res['copied_brain_dirs']}")
+        print(f"      Copied, not yet indexed by 2.0:    {res['copied_not_indexed']}")
         print(f"      WorkspaceStorage caches copied:    {res['copied_workspace_storage']}")
         if not chats_only:
             print(f"      New 2.0 projects promoted:         {res['new_projects_promoted']}")

@@ -49,7 +49,7 @@ Antigravity 2.0 introduces an entirely redesigned storage architecture and proje
 
 | Aspect | Antigravity IDE (1.x) | Antigravity 2.0 | Migrator Solution |
 | :--- | :--- | :--- | :--- |
-| **Conversation Index** | Base64 Protobuf map in `state.vscdb` (`trajectorySummaries`) | SQLite database (`conversation_summaries.db`) and binary proto (`agyhub_summaries_proto.pb`) | Bidirectional decoder and encoder converting between both formats |
+| **Conversation Index** | Base64 Protobuf map in `state.vscdb` (`trajectorySummaries`) | SQLite database (`conversation_summaries.db`) and binary proto (`agyhub_summaries_proto.pb`) | Adds 2.0 conversations to the IDE index, and updates existing 2.0 summaries |
 | **Workspace Model** | Folder URI keyed map | First-Class Projects with dedicated `project_id` UUIDs | Deterministic `UUIDv5` generation and Protobuf Field 18 binding |
 | **Project Registry & Config** | Implicit folder associations | Authoritative config files (`~/.gemini/config/projects/*.json`) and `projectsOrder` in `app_storage.json` | Automatic generation of 2.0 project JSON configs and sidebar registry order |
 | **Session Storage** | `~/.gemini/antigravity-ide/conversations/` and `brain/` | `~/.gemini/antigravity/conversations/` and `brain/` | Automatic file replication and synchronization |
@@ -58,7 +58,7 @@ Antigravity 2.0 introduces an entirely redesigned storage architecture and proje
 ## Features
 
 ### Bidirectional Migration & Synchronization
-- **IDE to 2.0 (`ide-to-2`)**: Imports legacy IDE conversation sessions into 2.0, unpacks Protobuf records into SQLite rows, updates the binary search index, and registers workspaces.
+- **IDE to 2.0 (`ide-to-2`)**: Copies legacy IDE conversation files into 2.0, assigns indexed conversations to projects, updates the binary search index, and registers workspaces. The migrator does not create rows in `conversation_summaries.db`. Antigravity 2.0 owns that index, and the result shows chats without a row as "Copied, not yet indexed by 2.0". If 2.0 indexes them later, run the migration again to assign their projects.
 - **Chats-Only Mode (`--chats-only`)**: Migrates conversation sessions, transcripts, and histories without promoting workspaces to First-Class Project entities or editing project registries. Chats remain unassigned under "outside of project".
 - **2.0 to IDE (`2-to-ide`)**: Backports conversations and sessions created in Antigravity 2.0 into the IDE's `state.vscdb` Protobuf schema, enabling complete portability back to 1.x.
 - **Two-Way Synchronization (`both`)**: Keeps both environments in sync without creating duplicate conversation entries.

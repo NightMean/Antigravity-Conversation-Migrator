@@ -3,10 +3,14 @@ import tempfile
 import sqlite3
 import json
 import base64
+from contextlib import closing
 from pathlib import Path
 from antigravity_conversation_migrator.paths import AntigravityPaths
 from antigravity_conversation_migrator.migrator import Migrator
 from antigravity_conversation_migrator.proto import encode_field, get_cascade_metadata_project_id
+
+INDEX_KEY = "antigravityUnifiedStateSync.trajectorySummaries"
+RECENT_KEY = "history.recentlyOpenedPathsList"
 
 class TestMigrator(unittest.TestCase):
     def setUp(self):
@@ -140,6 +144,71 @@ class TestMigrator(unittest.TestCase):
             d = json.load(f)
             order = json.loads(d["projectsOrder"])
             self.assertEqual(order, ["default-cli-project"])
+
+    def read_item(self, db, key):
+        with closing(sqlite3.connect(db)) as conn:
+            row = conn.execute("SELECT value FROM ItemTable WHERE key = ?", (key,)).fetchone()
+        return row[0] if row else None
+
+    def write_item(self, db, key, value):
+        with closing(sqlite3.connect(db)) as conn:
+            conn.execute("INSERT OR REPLACE INTO ItemTable VALUES (?, ?)", (key, value))
+            conn.commit()
+
+    def test_ide_index_gets_wrapped_entries_and_keeps_existing_ones(self):
+        existing = encode_field(1, 2, encode_field(1, 2, "ide-only") + encode_field(2, 2, encode_field(1, 2, "QUJD"))) + encode_field(9, 5, b"abcd")
+        self.write_item(self.paths.ide_vscdb, INDEX_KEY, base64.b64encode(existing).decode())
+
+        self.assertEqual(Migrator(paths=self.paths).migrate_2_to_ide()["indexed_in_ide"], 1)
+
+        merged = base64.b64decode(self.read_item(self.paths.ide_vscdb, INDEX_KEY))
+        summary = base64.b64encode(encode_field(1, 2, "Test Chat Title"))
+        added = encode_field(1, 2, encode_field(1, 2, "conv-1234") + encode_field(2, 2, encode_field(1, 2, summary)))
+        self.assertEqual(merged, existing + added)
+
+    def test_damaged_target_data_is_not_overwritten(self):
+        damaged = base64.b64encode(encode_field(1, 2, "entry")[:-1]).decode()
+        self.write_item(self.paths.ide_vscdb, INDEX_KEY, damaged)
+        self.write_item(self.paths.ag2_vscdb, RECENT_KEY, "{broken")
+        self.paths.ag2_agyhub_pb.write_bytes(b"\x0a\x7f")
+
+        migrator = Migrator(paths=self.paths)
+        migrator.migrate_ide_to_2()
+        migrator.migrate_2_to_ide()
+
+        self.assertEqual(self.read_item(self.paths.ide_vscdb, INDEX_KEY), damaged)
+        self.assertEqual(self.read_item(self.paths.ag2_vscdb, RECENT_KEY), "{broken")
+        self.assertEqual(self.paths.ag2_agyhub_pb.read_bytes(), b"\x0a\x7f")
+        self.assertEqual(len(migrator.errors), 3)
+
+    def test_recent_paths_merge_keeps_workspace_files(self):
+        ag2 = [{"folderUri": "a"}, {"workspace": {"id": "1", "configPath": "x"}}, {"fileUri": "b"}]
+        ide = [{"workspace": {"id": "2", "configPath": "x"}}, {"folderUri": "c"}]
+        self.write_item(self.paths.ag2_vscdb, RECENT_KEY, json.dumps({"entries": ag2, "other": 1}))
+        self.write_item(self.paths.ide_vscdb, RECENT_KEY, json.dumps({"entries": ide}))
+
+        Migrator(paths=self.paths).migrate_ide_to_2()
+
+        merged = json.loads(self.read_item(self.paths.ag2_vscdb, RECENT_KEY))
+        self.assertEqual(merged, {"entries": ag2 + [{"folderUri": "c"}], "other": 1})
+
+    def test_old_ag2_index_is_deleted_only_when_fully_indexed(self):
+        def index(*ids):
+            return base64.b64encode(b"".join(encode_field(1, 2, encode_field(1, 2, cid)) for cid in ids)).decode()
+
+        for ids, chats_only, deleted in ((("conv-1234", "unknown"), False, False), (("conv-1234",), True, False), (("conv-1234",), False, True)):
+            with self.subTest(ids=ids, chats_only=chats_only):
+                self.write_item(self.paths.ag2_vscdb, INDEX_KEY, index(*ids))
+                Migrator(paths=self.paths).migrate_ide_to_2(chats_only=chats_only)
+                self.assertEqual(self.read_item(self.paths.ag2_vscdb, INDEX_KEY) is None, deleted)
+
+    def test_agyhub_entries_without_row_are_kept(self):
+        orphan = encode_field(1, 2, encode_field(1, 2, "pb-only") + encode_field(2, 2, encode_field(1, 2, "x"))) + encode_field(7, 2, "extra")
+        self.paths.ag2_agyhub_pb.write_bytes(orphan)
+        Migrator(paths=self.paths).migrate_ide_to_2()
+        data = self.paths.ag2_agyhub_pb.read_bytes()
+        self.assertTrue(data.startswith(orphan))
+        self.assertIn(b"conv-1234", data[len(orphan):])
 
     def test_detect_workspace_multi_uri(self):
         migrator = Migrator(paths=self.paths)

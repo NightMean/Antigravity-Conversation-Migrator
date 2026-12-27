@@ -53,6 +53,41 @@ def copy_directory_files(src_dir: Path, dst_dir: Path, is_dir: bool = False, dry
                     shutil.copy2(item, target)
     return copied
 
+def parse_uris(ws_json: Optional[str]) -> List[str]:
+    """Parses a workspace_uris column. It can hold NULL, "" or JSON null besides a list."""
+    try:
+        uris = json.loads(ws_json) if ws_json else []
+    except ValueError:
+        return []
+    return [u for u in uris if isinstance(u, str) and u] if isinstance(uris, list) else []
+
+def decode_base64_proto(value: Any) -> List[Tuple[int, int, Any]]:
+    """Decodes a Base64 protobuf value of state.vscdb. Raises ValueError when it is damaged."""
+    if isinstance(value, str):
+        value = value.encode("ascii")
+    return decode_proto_fields(base64.b64decode(value.strip(), validate=True))
+
+def entry_key(entry: Any) -> Optional[str]:
+    """Returns the key (field 1) of a serialized map entry, or None when it has none."""
+    try:
+        for fn, wire, val in decode_proto_fields(entry):
+            if fn == 1 and wire == 2:
+                return val.decode("utf-8")
+    except (ValueError, TypeError):
+        pass
+    return None
+
+def recent_entry_key(entry: Any) -> str:
+    """Identifies an item of recentlyOpenedPathsList. A multi-root workspace item is an object."""
+    if isinstance(entry, dict):
+        target = entry.get("folderUri") or entry.get("workspace") or entry.get("fileUri")
+        if isinstance(target, dict):
+            target = target.get("configPath") or target
+        if isinstance(target, str):
+            return target
+        entry = target or entry
+    return json.dumps(entry, sort_keys=True)
+
 class Migrator:
     def __init__(self, paths: Optional[AntigravityPaths] = None):
         self.paths = paths or AntigravityPaths()
@@ -123,6 +158,7 @@ class Migrator:
             "new_projects_promoted": 0,
             "conversations_assigned": 0,
             "total_sidebar_projects": 0,
+            "copied_not_indexed": 0,
         }
 
         # 1. Copy raw conversation .db files & brain directories
@@ -138,10 +174,14 @@ class Migrator:
 
         # 2. Merge state.vscdb entries
         if self.paths.ide_vscdb.exists() and self.paths.ag2_vscdb.exists():
-            self._merge_vscdb_ide_to_2(dry_run=dry_run)
+            self._merge_vscdb_ide_to_2(dry_run=dry_run, chats_only=chats_only)
 
         if not self.paths.ag2_conv_db.exists():
             self._note(self.warnings, "conversation_summaries.db was not found. Start Antigravity 2.0 once, then run the migration again to assign projects.")
+
+        if self.paths.ide_conversations.exists():
+            ide_ids = {f.stem for f in self.paths.ide_conversations.iterdir() if f.suffix in (".db", ".pb")}
+            results["copied_not_indexed"] = len(ide_ids - self._summary_ids())
 
         # 3. Synchronize conversation_summaries.db & Project Entities (if not chats_only)
         if not chats_only and self.paths.ag2_conv_db.exists():
@@ -161,71 +201,102 @@ class Migrator:
 
         return results
 
-    def _merge_vscdb_ide_to_2(self, dry_run: bool = False):
+    def _merge_vscdb_ide_to_2(self, dry_run: bool = False, chats_only: bool = False):
         """Merges trajectorySummaries, sidebarWorkspaces, and recentlyOpenedPathsList into 2.0 state.vscdb."""
         with closing(sqlite3.connect(sqlite_readonly_uri(self.paths.ide_vscdb), uri=True)) as conn_ide, \
                 closing(sqlite3.connect(self.paths.ag2_vscdb if not dry_run else sqlite_readonly_uri(self.paths.ag2_vscdb), uri=dry_run)) as conn_ag2:
-            self._merge_vscdb(conn_ide, conn_ag2, dry_run)
+            self._merge_vscdb(conn_ide, conn_ag2, dry_run, chats_only)
 
-    def _merge_vscdb(self, conn_ide: sqlite3.Connection, conn_ag2: sqlite3.Connection, dry_run: bool):
+    def _merge_vscdb(self, conn_ide: sqlite3.Connection, conn_ag2: sqlite3.Connection, dry_run: bool, chats_only: bool):
         # A. history.recentlyOpenedPathsList (JSON merge)
-        row_ide_rec = conn_ide.execute("SELECT value FROM ItemTable WHERE key = 'history.recentlyOpenedPathsList'").fetchone()
-        row_ag2_rec = conn_ag2.execute("SELECT value FROM ItemTable WHERE key = 'history.recentlyOpenedPathsList'").fetchone()
+        def recent_paths(conn: sqlite3.Connection) -> Dict[str, Any]:
+            value = self._read_item(conn, "history.recentlyOpenedPathsList")
+            data = json.loads(value) if value else {}
+            if not isinstance(data, dict) or not isinstance(data.get("entries", []), list):
+                raise ValueError("unexpected structure")
+            return data
 
-        recent_entries = []
-        seen_uris = set()
-        for row in [row_ag2_rec, row_ide_rec]:
-            if row and row[0]:
-                try:
-                    d = json.loads(row[0])
-                    for item in d.get("entries", []):
-                        u = item.get("folderUri") or item.get("workspace") or item.get("fileUri")
-                        if u and u not in seen_uris:
-                            seen_uris.add(u)
-                            recent_entries.append(item)
-                except Exception:
-                    pass
+        source = self._read_mergeable("recent folders", recent_paths, conn_ide, conn_ag2)
+        if source:
+            ide_recent, merged = source
+            entries = list(merged.get("entries", []))
+            seen = {recent_entry_key(item) for item in entries}
+            for item in ide_recent.get("entries", []):
+                key = recent_entry_key(item)
+                if key not in seen:
+                    seen.add(key)
+                    entries.append(item)
+            if len(entries) > len(merged.get("entries", [])) and not dry_run:
+                merged["entries"] = entries
+                self._write_item(conn_ag2, "history.recentlyOpenedPathsList", json.dumps(merged))
 
         # B. sidebarWorkspaces (Protobuf merge)
-        row_ide_ws = conn_ide.execute("SELECT value FROM ItemTable WHERE key = 'antigravityUnifiedStateSync.sidebarWorkspaces'").fetchone()
-        row_ag2_ws = conn_ag2.execute("SELECT value FROM ItemTable WHERE key = 'antigravityUnifiedStateSync.sidebarWorkspaces'").fetchone()
+        ws_key = "antigravityUnifiedStateSync.sidebarWorkspaces"
 
-        projects_by_uri = {}
-        for row in [row_ag2_ws, row_ide_ws]:
-            if row and row[0]:
-                try:
-                    raw_bytes = base64.b64decode(row[0])
-                    fields = decode_proto_fields(raw_bytes)
-                    for fn, wire, val in fields:
-                        if fn == 1 and isinstance(val, bytes):
-                            sub = decode_proto_fields(val)
-                            for sfn, swire, sval in sub:
-                                if sfn == 1 and isinstance(sval, bytes):
-                                    u = sval.decode('utf-8', errors='ignore')
-                                    projects_by_uri[u] = val
-                                    break
-                except Exception:
-                    pass
+        def sidebar_workspaces(conn: sqlite3.Connection) -> List[Tuple[int, int, Any]]:
+            value = self._read_item(conn, ws_key)
+            return decode_base64_proto(value) if value else []
 
-        merged_ws_bytes = bytearray()
-        for u, val in projects_by_uri.items():
-            merged_ws_bytes.extend(encode_field(1, 2, val))
-        new_ws_b64 = base64.b64encode(merged_ws_bytes).decode('utf-8')
+        source = self._read_mergeable("sidebar workspaces", sidebar_workspaces, conn_ide, conn_ag2)
+        if source:
+            ide_fields, ag2_fields = source
+            ide_by_uri = {entry_key(val): val for fn, _, val in ide_fields if fn == 1 and entry_key(val)}
+            merged_fields = []
+            for fn, wire, val in ag2_fields:
+                if fn == 1:
+                    val = ide_by_uri.pop(entry_key(val), val)
+                merged_fields.append((fn, wire, val))
+            merged_fields.extend((1, 2, val) for val in ide_by_uri.values())
+            if merged_fields != ag2_fields and not dry_run:
+                encoded = b"".join(encode_field(*field) for field in merged_fields)
+                self._write_item(conn_ag2, ws_key, base64.b64encode(encoded).decode("ascii"))
+
+        # Ensure Antigravity 2.0 does not read stale trajectorySummaries protobuf from state.vscdb
+        if not dry_run and not chats_only and self._is_fully_indexed(conn_ag2):
+            conn_ag2.execute("DELETE FROM ItemTable WHERE key = 'antigravityUnifiedStateSync.trajectorySummaries'")
 
         if not dry_run:
-            conn_ag2.execute(
-                "INSERT OR REPLACE INTO ItemTable (key, value) VALUES ('history.recentlyOpenedPathsList', ?)",
-                (json.dumps({"entries": recent_entries}),)
-            )
-            conn_ag2.execute(
-                "INSERT OR REPLACE INTO ItemTable (key, value) VALUES ('antigravityUnifiedStateSync.sidebarWorkspaces', ?)",
-                (new_ws_b64,)
-            )
-            # Ensure Antigravity 2.0 does not read stale trajectorySummaries protobuf from state.vscdb
-            conn_ag2.execute(
-                "DELETE FROM ItemTable WHERE key = 'antigravityUnifiedStateSync.trajectorySummaries'"
-            )
             conn_ag2.commit()
+
+    @staticmethod
+    def _read_item(conn: sqlite3.Connection, key: str) -> Any:
+        row = conn.execute("SELECT value FROM ItemTable WHERE key = ?", (key,)).fetchone()
+        return row[0] if row else None
+
+    @staticmethod
+    def _write_item(conn: sqlite3.Connection, key: str, value: str) -> None:
+        conn.execute("INSERT OR REPLACE INTO ItemTable (key, value) VALUES (?, ?)", (key, value))
+
+    def _read_mergeable(self, label: str, read: Any, conn_source: sqlite3.Connection, conn_target: sqlite3.Connection) -> Optional[Tuple[Any, Any]]:
+        """Reads both sides of a merge. Returns None when one is damaged, so that the target is not overwritten."""
+        try:
+            source = read(conn_source)
+        except ValueError as e:
+            self._note(self.warnings, f"The {label} of Antigravity IDE were not merged because they are damaged: {e}")
+            return None
+        try:
+            return source, read(conn_target)
+        except ValueError as e:
+            self._note(self.errors, f"The {label} of Antigravity 2.0 are damaged and were left unchanged: {e}")
+            return None
+
+    def _summary_ids(self) -> set:
+        """Returns the IDs of all conversations that Antigravity 2.0 has indexed."""
+        if not self.paths.ag2_conv_db.exists():
+            return set()
+        with closing(sqlite3.connect(sqlite_readonly_uri(self.paths.ag2_conv_db), uri=True)) as conn:
+            return {row[0] for row in conn.execute("SELECT conversation_id FROM conversation_summaries")}
+
+    def _is_fully_indexed(self, conn_ag2: sqlite3.Connection) -> bool:
+        """True when each conversation of the old 2.0 index also has a row in conversation_summaries.db."""
+        value = self._read_item(conn_ag2, "antigravityUnifiedStateSync.trajectorySummaries")
+        if not value:
+            return False
+        try:
+            ids = {entry_key(val) for fn, _, val in decode_base64_proto(value)}
+        except ValueError:
+            return False
+        return ids <= self._summary_ids()
 
     @staticmethod
     def _score_project_match(candidate_name: str, text: str) -> int:
@@ -390,11 +461,8 @@ class Migrator:
         # 1. Detect canonical workspaces for all conversations
         detected_ws_map = {}
         for cid, title, preview, ws_json, pid, raw in all_convs:
-            try:
-                uris = json.loads(ws_json) if ws_json else []
-            except Exception:
-                uris = []
-            detected_ws_map[cid] = self._detect_conversation_workspace(cid, title, preview, uris)
+            uris = parse_uris(ws_json)
+            detected_ws_map[cid] = self._detect_conversation_workspace(cid, title or "", preview or "", uris)
 
         # 2. Establish project IDs (map each canonical workspace to a unique project ID)
         ws_to_pid = {}
@@ -532,14 +600,9 @@ class Migrator:
 
         # 4. Update conversations
         convs_updated = 0
-        updated_summaries_proto = {}
+        damaged = set()
 
         for cid, title, preview, ws_json, pid, raw in all_convs:
-            try:
-                uris = json.loads(ws_json) if ws_json else []
-            except Exception:
-                uris = []
-
             canonical_ws = detected_ws_map[cid]
             target_pid = ws_to_pid.get(canonical_ws, "outside-of-project") if canonical_ws else "outside-of-project"
             new_ws_json = json.dumps([canonical_ws]) if canonical_ws else ""
@@ -560,6 +623,7 @@ class Migrator:
                 ) if raw else raw
             except ValueError as e:
                 self._note(self.warnings, f"Skipped {cid}: its stored summary is damaged ({e}).")
+                damaged.add(cid)
                 continue
 
             needs_pid = bool(pid != target_pid or current_proto_pid != target_pid)
@@ -572,7 +636,6 @@ class Migrator:
                 new_raw = expected_raw
 
                 convs_updated += 1
-                updated_summaries_proto[cid] = (new_pid, new_title, new_raw)
 
                 if not dry_run:
                     cur.execute(
@@ -604,28 +667,32 @@ class Migrator:
                             self._note(self.warnings, f"Skipped project update in {c_file.name}: its metadata is damaged ({e}).")
                         except Exception as e:
                             self._note(self.errors, f"Could not update project in {c_file.name}: {e}")
-            elif raw:
-                # Keep in memory for full agyhub_pb synchronization
-                updated_summaries_proto[cid] = (pid, title, raw)
 
         if not dry_run:
             conn.commit()
 
-            # Update agyhub_summaries_proto.pb: sync all active conversation summaries directly from conversation_summaries
+            # Update agyhub_summaries_proto.pb from conversation_summaries. Entries without a row stay.
             if self.paths.ag2_agyhub_pb.exists():
                 try:
                     cur.execute("SELECT conversation_id, raw_summary FROM conversation_summaries WHERE raw_summary IS NOT NULL")
                     all_db_summaries = cur.fetchall()
+                    summaries = {cid_val: raw_bytes for cid_val, raw_bytes in all_db_summaries if raw_bytes and cid_val not in damaged}
+                    old_pb = self.paths.ag2_agyhub_pb.read_bytes()
                     new_pb = bytearray()
-                    for cid_val, raw_bytes in all_db_summaries:
-                        if raw_bytes:
-                            entry_b = bytearray()
-                            entry_b.extend(encode_field(1, 2, cid_val.encode("utf-8")))
-                            entry_b.extend(encode_field(2, 2, raw_bytes))
-                            new_pb.extend(encode_field(1, 2, bytes(entry_b)))
+                    known = set()
+                    for fn, wire, val in decode_proto_fields(old_pb):
+                        cid_val = entry_key(val) if fn == 1 else None
+                        if cid_val in summaries:
+                            known.add(cid_val)
+                            val = add_or_replace_field(val, 2, 2, summaries[cid_val])
+                        new_pb.extend(encode_field(fn, wire, val))
+                    for cid_val, raw_bytes in summaries.items():
+                        if cid_val not in known:
+                            new_pb.extend(encode_field(1, 2, encode_field(1, 2, cid_val) + encode_field(2, 2, raw_bytes)))
 
-                    with open(self.paths.ag2_agyhub_pb, "wb") as f:
-                        f.write(new_pb)
+                    if new_pb != old_pb:
+                        with open(self.paths.ag2_agyhub_pb, "wb") as f:
+                            f.write(new_pb)
                 except Exception as e:
                     self._note(self.errors, f"Could not update {self.paths.ag2_agyhub_pb.name}: {e}")
 
@@ -688,44 +755,33 @@ class Migrator:
             return self._merge_ide_index(conn_ide, ag2_convs, dry_run)
 
     def _merge_ide_index(self, conn_ide: sqlite3.Connection, ag2_convs: Dict[str, bytes], dry_run: bool) -> int:
-        row = conn_ide.execute("SELECT value FROM ItemTable WHERE key = 'antigravityUnifiedStateSync.trajectorySummaries'").fetchone()
+        """Appends missing conversations to the IDE index. Existing entries stay byte for byte."""
+        index_key = "antigravityUnifiedStateSync.trajectorySummaries"
+        value = self._read_item(conn_ide, index_key)
+        try:
+            fields = decode_base64_proto(value) if value else []
+        except ValueError as e:
+            self._note(self.errors, f"The conversation index of Antigravity IDE is damaged and was left unchanged: {e}")
+            return 0
 
-        ide_entries = {}
-        if row and row[0]:
-            try:
-                raw_bytes = base64.b64decode(row[0])
-                fields = decode_proto_fields(raw_bytes)
-                for fn, wire, val in fields:
-                    if fn == 1 and isinstance(val, bytes):
-                        sub = decode_proto_fields(val)
-                        cid = None
-                        for sfn, sw, sv in sub:
-                            if sfn == 1 and isinstance(sv, bytes):
-                                cid = sv.decode('utf-8', errors='ignore')
-                                break
-                        if cid:
-                            ide_entries[cid] = val
-            except Exception:
-                pass
-
+        known = {entry_key(val) for fn, _, val in fields if fn == 1}
+        merged = bytearray(base64.b64decode(value) if value else b"")
         new_count = 0
         for cid, raw_sum in ag2_convs.items():
-            if cid not in ide_entries and raw_sum:
-                new_count += 1
-                entry = bytearray()
-                entry.extend(encode_field(1, 2, cid.encode('utf-8')))
-                entry.extend(encode_field(2, 2, raw_sum))
-                ide_entries[cid] = bytes(entry)
+            if cid in known or not raw_sum:
+                continue
+            try:
+                decode_proto_fields(raw_sum)
+            except ValueError as e:
+                self._note(self.warnings, f"Skipped {cid}: its stored summary is damaged ({e}).")
+                continue
+            new_count += 1
+            # The IDE stores each summary as Base64 text inside a wrapper message.
+            wrapper = encode_field(1, 2, base64.b64encode(raw_sum))
+            merged.extend(encode_field(1, 2, encode_field(1, 2, cid) + encode_field(2, 2, wrapper)))
 
         if not dry_run and new_count > 0:
-            merged_buf = bytearray()
-            for cid, val in ide_entries.items():
-                merged_buf.extend(encode_field(1, 2, val))
-            new_b64 = base64.b64encode(merged_buf).decode('utf-8')
-            conn_ide.execute(
-                "INSERT OR REPLACE INTO ItemTable (key, value) VALUES ('antigravityUnifiedStateSync.trajectorySummaries', ?)",
-                (new_b64,)
-            )
+            self._write_item(conn_ide, index_key, base64.b64encode(merged).decode("ascii"))
             conn_ide.commit()
 
         return new_count
