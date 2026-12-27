@@ -542,6 +542,9 @@ class Migrator:
             if cid in assigned_pids and len(uris) == 1:
                 pid = assigned_pids[cid]
                 ws = canonicalize_workspace_uri(uris[0])
+                # A chat in a folder of projects can belong to one of the projects inside it.
+                if is_projects_root(ws) and pid not in configured_pids:
+                    continue
                 if pid not in claimed_pids and ws not in ws_to_pid:
                     ws_to_pid[ws] = pid
                     claimed_pids.add(pid)
