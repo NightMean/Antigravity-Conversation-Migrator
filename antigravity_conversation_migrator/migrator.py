@@ -499,10 +499,19 @@ class Migrator:
                     assigned_pids[cid] = candidate
                     break
 
+        # Checked before any project is created, so that a skipped chat does not leave an empty project.
+        damaged = set()
+        for cid, title, preview, ws_json, pid, raw in all_convs:
+            try:
+                set_cascade_metadata_project_id(raw, "", title=title or preview)
+            except ValueError as e:
+                self._note(self.warnings, f"Skipped {cid}: its stored summary is damaged ({e}).")
+                damaged.add(cid)
+
         # 1. Detect canonical workspaces for conversations without a project
         detected_ws_map = {}
         for cid, title, preview, ws_json, pid, raw in all_convs:
-            if cid not in assigned_pids:
+            if cid not in assigned_pids and cid not in damaged:
                 detected_ws_map[cid] = self._detect_conversation_workspace(cid, title or "", preview or "", parse_uris(ws_json))
 
         # 2. Establish project IDs (map each canonical workspace to a unique project ID)
@@ -622,10 +631,11 @@ class Migrator:
 
         # 4. Update conversations
         convs_assigned = 0
-        damaged = set()
         project_of_chat = {}
 
         for cid, title, preview, ws_json, pid, raw in all_convs:
+            if cid in damaged:
+                continue
             uris = parse_uris(ws_json)
             canonical_ws = detected_ws_map.get(cid, "")
             is_workspace = lambda u: canonicalize_workspace_uri(u) == canonical_ws
@@ -637,20 +647,15 @@ class Migrator:
             new_ws_json = ws_json if new_uris == uris else json.dumps(new_uris)
 
             new_title = preview if (not title and preview) else title
-            try:
-                raw_pid = get_cascade_metadata_project_id(raw)
-                new_raw = set_cascade_metadata_project_id(
-                    raw,
-                    "" if raw_pid and raw_pid != "outside-of-project" else new_pid,
-                    title=new_title,
-                    conversation_id=cid,
-                    workspace_uri=canonical_ws,
-                    is_workspace=is_workspace
-                ) if raw else raw
-            except ValueError as e:
-                self._note(self.warnings, f"Skipped {cid}: its stored summary is damaged ({e}).")
-                damaged.add(cid)
-                continue
+            raw_pid = get_cascade_metadata_project_id(raw)
+            new_raw = set_cascade_metadata_project_id(
+                raw,
+                "" if raw_pid and raw_pid != "outside-of-project" else new_pid,
+                title=new_title,
+                conversation_id=cid,
+                workspace_uri=canonical_ws,
+                is_workspace=is_workspace
+            ) if raw else raw
             if new_pid != "outside-of-project":
                 project_of_chat[cid] = new_pid
 
