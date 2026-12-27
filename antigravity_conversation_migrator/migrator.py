@@ -31,7 +31,6 @@ from .proto import (
     set_cascade_metadata_project_id,
     get_cascade_metadata_project_id,
     get_cascade_metadata_conversation_id,
-    get_cascade_trajectory_workspace_uri,
 )
 from .paths import AntigravityPaths, canonicalize_workspace_uri, sqlite_readonly_uri
 
@@ -547,20 +546,24 @@ class Migrator:
 
             current_proto_pid = get_cascade_metadata_project_id(raw) if raw else None
             current_proto_cid = get_cascade_metadata_conversation_id(raw) if raw else None
-            current_proto_ws = get_cascade_trajectory_workspace_uri(raw) if raw else None
 
             new_pid = target_pid
             new_title = preview if (not title and preview) else title
-            expected_raw = set_cascade_metadata_project_id(
-                raw,
-                new_pid,
-                title=new_title,
-                conversation_id=cid,
-                workspace_uri=canonical_ws
-            ) if raw else raw
+            try:
+                expected_raw = set_cascade_metadata_project_id(
+                    raw,
+                    new_pid,
+                    title=new_title,
+                    conversation_id=cid,
+                    workspace_uri=canonical_ws,
+                    is_workspace=lambda u: canonicalize_workspace_uri(u) == canonical_ws
+                ) if raw else raw
+            except ValueError as e:
+                self._note(self.warnings, f"Skipped {cid}: its stored summary is damaged ({e}).")
+                continue
 
             needs_pid = bool(pid != target_pid or current_proto_pid != target_pid)
-            needs_ws = bool(ws_json != new_ws_json or (canonical_ws and current_proto_ws != canonical_ws))
+            needs_ws = bool(ws_json != new_ws_json)
             needs_cid = bool(not current_proto_cid)
             needs_title = bool(not title and preview)
             needs_raw = bool(raw and expected_raw != raw)
@@ -597,6 +600,8 @@ class Migrator:
                                     updated_blob = add_or_replace_field(row_blob[0], 18, 2, new_pid)
                                     ccur.execute("UPDATE trajectory_metadata_blob SET data = ? WHERE id = 'main'", (updated_blob,))
                                     cdb.commit()
+                        except ValueError as e:
+                            self._note(self.warnings, f"Skipped project update in {c_file.name}: its metadata is damaged ({e}).")
                         except Exception as e:
                             self._note(self.errors, f"Could not update project in {c_file.name}: {e}")
             elif raw:

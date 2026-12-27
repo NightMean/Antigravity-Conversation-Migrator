@@ -1,67 +1,57 @@
 """
 Pure-Python Protobuf Wire Encoder / Decoder
 ===========================================
-Handles wire types 0 (Varint), 2 (Length-delimited), and tag operations without
-external dependencies (no protoc or grpc required).
+Handles wire types 0 (Varint), 1 (64-bit), 2 (Length-delimited), 5 (32-bit), and tag
+operations without external dependencies (no protoc or grpc required).
 """
 
-from typing import List, Tuple, Any, Optional
+import urllib.parse
+from typing import Callable, Iterator, List, Tuple, Any, Optional
+
+def _read_varint(buf: bytes, offset: int) -> Tuple[int, int]:
+    """Returns (value, next offset)."""
+    val = 0
+    for shift in range(0, 70, 7):
+        if offset >= len(buf):
+            raise ValueError("Truncated protobuf data: incomplete varint")
+        byte = buf[offset]
+        offset += 1
+        val |= (byte & 0x7F) << shift
+        if not (byte & 0x80):
+            return val, offset
+    raise ValueError("Invalid protobuf data: varint longer than 10 bytes")
+
+def _iter_proto_fields(buf: bytes) -> Iterator[Tuple[int, int, Any, int, int]]:
+    """Yields (field_number, wire_type, value, start, end) for each top-level field."""
+    offset = 0
+    while offset < len(buf):
+        start = offset
+        tag, offset = _read_varint(buf, offset)
+        fn, wire = tag >> 3, tag & 7
+        if fn == 0:
+            raise ValueError("Invalid protobuf data: field number 0")
+        if wire == 0:
+            val, offset = _read_varint(buf, offset)
+        elif wire in (1, 2, 5):
+            if wire == 2:
+                size, offset = _read_varint(buf, offset)
+            else:
+                size = 8 if wire == 1 else 4
+            if size > len(buf) - offset:
+                raise ValueError(f"Truncated protobuf data: field {fn} needs {size} bytes, {len(buf) - offset} left")
+            val = buf[offset:offset + size]
+            offset += size
+        else:
+            raise ValueError(f"Unsupported wire type {wire} in field {fn}")
+        yield fn, wire, val, start, offset
 
 def decode_proto_fields(buf: bytes) -> List[Tuple[int, int, Any]]:
     """
     Decodes serialized protobuf wire format into a list of (field_number, wire_type, value).
-    Supports wire type 0 (varint) and wire type 2 (length-delimited bytes).
+    Varints decode to int; all other wire types decode to their raw bytes.
+    Raises ValueError on malformed input: a partial result would lose fields when re-encoded.
     """
-    offset = 0
-    fields = []
-    while offset < len(buf):
-        shift = 0
-        tag = 0
-        while True:
-            if offset >= len(buf):
-                break
-            byte = buf[offset]
-            offset += 1
-            tag |= (byte & 0x7F) << shift
-            if not (byte & 0x80):
-                break
-            shift += 7
-        if offset > len(buf):
-            break
-        wire = tag & 7
-        fn = tag >> 3
-        if wire == 0:
-            shift = 0
-            val = 0
-            while True:
-                if offset >= len(buf):
-                    break
-                byte = buf[offset]
-                offset += 1
-                val |= (byte & 0x7F) << shift
-                if not (byte & 0x80):
-                    break
-                shift += 7
-            fields.append((fn, wire, val))
-        elif wire == 2:
-            shift = 0
-            l = 0
-            while True:
-                if offset >= len(buf):
-                    break
-                byte = buf[offset]
-                offset += 1
-                l |= (byte & 0x7F) << shift
-                if not (byte & 0x80):
-                    break
-                shift += 7
-            val = buf[offset:offset + l]
-            offset += l
-            fields.append((fn, wire, val))
-        else:
-            # Wire types 1, 3, 4, 5 encountered, break to prevent corrupted parsing
-            break
-    return fields
+    return [(fn, wire, val) for fn, wire, val, _, _ in _iter_proto_fields(buf)]
 
 def encode_varint(val: int) -> bytes:
     """Encodes an integer into standard protobuf varint bytes."""
@@ -86,173 +76,126 @@ def encode_field(fn: int, wire: int, data: Any) -> bytes:
         if isinstance(data, str):
             data = data.encode('utf-8')
         return tag_bytes + encode_varint(len(data)) + data
+    elif wire in (1, 5):
+        return tag_bytes + data
     raise ValueError(f"Unsupported wire type {wire}")
 
 def add_or_replace_field(raw_blob: bytes, fn: int, wire: int, data: Any) -> bytes:
     """
-    Inserts or replaces a specific field number in a protobuf payload.
-    Preserves all surrounding fields intact.
+    Inserts or replaces a specific top-level field number in a protobuf payload.
+    Copies all other fields byte for byte.
     """
     new_field_bytes = encode_field(fn, wire, data)
-    tag_bytes = encode_varint((fn << 3) | wire)
-    
-    idx = raw_blob.find(tag_bytes)
-    if idx != -1 and wire == 2:
-        offset = idx + len(tag_bytes)
-        l = 0
-        shift = 0
-        l_bytes_len = 0
-        while offset < len(raw_blob):
-            byte = raw_blob[offset]
-            offset += 1
-            l_bytes_len += 1
-            l |= (byte & 0x7F) << shift
-            if not (byte & 0x80):
-                break
-            shift += 7
-        total_old_len = len(tag_bytes) + l_bytes_len + l
-        return raw_blob[:idx] + new_field_bytes + raw_blob[idx + total_old_len:]
-    elif idx != -1 and wire == 0:
-        offset = idx + len(tag_bytes)
-        while offset < len(raw_blob) and (raw_blob[offset] & 0x80):
-            offset += 1
-        offset += 1
-        return raw_blob[:idx] + new_field_bytes + raw_blob[offset:]
-    else:
-        return raw_blob + new_field_bytes
+    out = bytearray()
+    replaced = False
+    for cur_fn, _, _, start, end in _iter_proto_fields(raw_blob):
+        if cur_fn != fn:
+            out.extend(raw_blob[start:end])
+        elif not replaced:
+            # Readers use the last occurrence, so later duplicates must not survive.
+            replaced = True
+            out.extend(new_field_bytes)
+    if not replaced:
+        out.extend(new_field_bytes)
+    return bytes(out)
+
+def _get_descriptor_uri(descriptor: bytes) -> str:
+    for fn, wire, val in decode_proto_fields(descriptor):
+        if fn == 1 and wire == 2:
+            return val.decode("utf-8", errors="ignore")
+    return ""
+
+def _same_uri_text(a: str, b: str) -> bool:
+    """True when two URIs differ only in percent-encoding or letter case."""
+    return urllib.parse.unquote(a).lower() == urllib.parse.unquote(b).lower()
 
 def set_cascade_metadata_project_id(
     raw_blob: bytes,
     project_id: str,
     title: Optional[str] = None,
     conversation_id: Optional[str] = None,
-    workspace_uri: Optional[str] = None
+    workspace_uri: Optional[str] = None,
+    is_workspace: Optional[Callable[[str], bool]] = None
 ) -> bytes:
     """
-    Sets or replaces project_id (subfield 18), conversation_id (subfield 6),
-    workspace_uri (subfield 7), and workspace descriptor (subfield 1) inside
-    CascadeMetadata (Field 17), as well as top-level Workspace Info (Field 9)
-    of a CascadeTrajectorySummary (raw_summary).
+    Sets project_id (subfield 18), conversation_id (subfield 6), workspace_uri (subfield 7)
+    and workspace descriptor (subfield 1) inside CascadeMetadata (Field 17), as well as
+    top-level Workspace Info (Field 9) of a CascadeTrajectorySummary (raw_summary).
     Also strips any accidental top-level Field 18 and ensures Field 15 title is aligned.
-    """
-    ws_desc = None
-    if workspace_uri and project_id and project_id != "outside-of-project":
-        ws_desc = encode_field(1, 2, workspace_uri.encode("utf-8") if isinstance(workspace_uri, str) else workspace_uri) + encode_field(3, 2, b"")
 
-    if not raw_blob:
-        f17 = bytearray()
-        if ws_desc:
-            f17.extend(encode_field(1, 2, ws_desc))
-        if conversation_id:
-            f17.extend(encode_field(6, 2, conversation_id.encode("utf-8") if isinstance(conversation_id, str) else conversation_id))
-        if workspace_uri and project_id != "outside-of-project":
-            f17.extend(encode_field(7, 2, workspace_uri.encode("utf-8") if isinstance(workspace_uri, str) else workspace_uri))
-        if project_id:
-            f17.extend(encode_field(18, 2, project_id.encode("utf-8") if isinstance(project_id, str) else project_id))
+    An omitted value leaves the stored one as it is. Workspaces are only added when none is
+    stored. A stored URI changes only when is_workspace says that it is another address of
+    workspace_uri, for example after the folder moved to another drive.
+    """
+    if project_id == "outside-of-project":
+        workspace_uri = None
+    matches = is_workspace or (lambda uri: _same_uri_text(uri, workspace_uri))
+
+    def updated_uri(stored: str) -> str:
+        if workspace_uri and not _same_uri_text(stored, workspace_uri) and matches(stored):
+            return workspace_uri
+        return stored
+
+    def updated_descriptor(descriptor: bytes) -> bytes:
+        stored = _get_descriptor_uri(descriptor)
+        new = updated_uri(stored)
+        # Other subfields hold Git metadata of the folder.
+        return descriptor if new == stored else add_or_replace_field(descriptor, 1, 2, new)
+
+    new_descriptor = encode_field(1, 2, workspace_uri) + encode_field(3, 2, b"") if workspace_uri else b""
+
+    def updated_metadata(metadata: bytes) -> bytes:
         out = bytearray()
-        if ws_desc:
-            out.extend(encode_field(9, 2, ws_desc))
-        if title:
-            out.extend(encode_field(15, 2, encode_field(1, 2, title.encode("utf-8") if isinstance(title, str) else title)))
-        if f17:
-            out.extend(encode_field(17, 2, bytes(f17)))
+        present = set()
+        for fn, wire, val in decode_proto_fields(metadata):
+            if fn in (6, 18) and fn in present:
+                continue
+            present.add(fn)
+            if fn == 1 and wire == 2:
+                val = updated_descriptor(val)
+            elif fn == 7 and wire == 2:
+                stored = val.decode("utf-8", errors="ignore")
+                new = updated_uri(stored)
+                val = val if new == stored else new
+            elif fn == 6 and conversation_id:
+                wire, val = 2, conversation_id
+            elif fn == 18 and project_id:
+                wire, val = 2, project_id
+            out.extend(encode_field(fn, wire, val))
+        if workspace_uri and 1 not in present:
+            out.extend(encode_field(1, 2, new_descriptor))
+        if conversation_id and 6 not in present:
+            out.extend(encode_field(6, 2, conversation_id))
+        if workspace_uri and 7 not in present:
+            out.extend(encode_field(7, 2, workspace_uri))
+        if project_id and 18 not in present:
+            out.extend(encode_field(18, 2, project_id))
         return bytes(out)
 
-    fields = decode_proto_fields(raw_blob)
-    new_top = bytearray()
-    found_17 = False
-    found_9 = False
-
-    for fn, wire, val in fields:
+    out = bytearray()
+    present = set()
+    for fn, wire, val in decode_proto_fields(raw_blob or b""):
         if fn == 18:
             # Strip accidental top-level field 18
             continue
-        elif fn == 9:
-            if not found_9:
-                found_9 = True
-                if ws_desc:
-                    new_top.extend(encode_field(9, 2, ws_desc))
-            else:
-                # Discard duplicate field 9
-                continue
-        elif fn == 17 and wire == 2 and isinstance(val, bytes):
-            found_17 = True
-            subfields = decode_proto_fields(val)
-            new_f17 = bytearray()
-            found_1 = False
-            found_6 = False
-            found_7 = False
-            found_18 = False
+        present.add(fn)
+        if fn == 9 and wire == 2:
+            val = updated_descriptor(val)
+        elif fn == 15 and wire == 2 and title:
+            val = add_or_replace_field(val, 1, 2, title)
+        elif fn == 17 and wire == 2:
+            val = updated_metadata(val)
+        out.extend(encode_field(fn, wire, val))
 
-            for sfn, sw, sv in subfields:
-                if sfn == 1:
-                    if not found_1:
-                        found_1 = True
-                        if ws_desc:
-                            new_f17.extend(encode_field(1, 2, ws_desc))
-                elif sfn == 6:
-                    if not found_6:
-                        found_6 = True
-                        if conversation_id:
-                            new_f17.extend(encode_field(6, 2, conversation_id.encode("utf-8") if isinstance(conversation_id, str) else conversation_id))
-                        else:
-                            new_f17.extend(encode_field(sfn, sw, sv))
-                elif sfn == 7:
-                    if not found_7:
-                        found_7 = True
-                        if workspace_uri and project_id != "outside-of-project":
-                            new_f17.extend(encode_field(7, 2, workspace_uri.encode("utf-8") if isinstance(workspace_uri, str) else workspace_uri))
-                elif sfn == 18:
-                    if not found_18:
-                        found_18 = True
-                        if project_id:
-                            new_f17.extend(encode_field(18, 2, project_id.encode("utf-8") if isinstance(project_id, str) else project_id))
-                else:
-                    new_f17.extend(encode_field(sfn, sw, sv))
-
-            if not found_1 and ws_desc:
-                new_f17.extend(encode_field(1, 2, ws_desc))
-            if not found_6 and conversation_id:
-                new_f17.extend(encode_field(6, 2, conversation_id.encode("utf-8") if isinstance(conversation_id, str) else conversation_id))
-            if not found_7 and workspace_uri and project_id != "outside-of-project":
-                new_f17.extend(encode_field(7, 2, workspace_uri.encode("utf-8") if isinstance(workspace_uri, str) else workspace_uri))
-            if not found_18 and project_id:
-                new_f17.extend(encode_field(18, 2, project_id.encode("utf-8") if isinstance(project_id, str) else project_id))
-
-            new_top.extend(encode_field(17, 2, bytes(new_f17)))
-        elif fn == 15 and wire == 2 and isinstance(val, bytes) and title:
-            sub_15 = decode_proto_fields(val)
-            new_15 = bytearray()
-            found_t = False
-            for sfn, sw, sv in sub_15:
-                if sfn == 1:
-                    found_t = True
-                    new_15.extend(encode_field(1, 2, title.encode("utf-8") if isinstance(title, str) else title))
-                else:
-                    new_15.extend(encode_field(sfn, sw, sv))
-            if not found_t:
-                new_15.extend(encode_field(1, 2, title.encode("utf-8") if isinstance(title, str) else title))
-            new_top.extend(encode_field(15, 2, bytes(new_15)))
-        else:
-            new_top.extend(encode_field(fn, wire, val))
-
-    if not found_9 and ws_desc:
-        new_top.extend(encode_field(9, 2, ws_desc))
-
-    if not found_17 and (project_id or conversation_id or workspace_uri):
-        f17_bytes = bytearray()
-        if ws_desc:
-            f17_bytes.extend(encode_field(1, 2, ws_desc))
-        if conversation_id:
-            f17_bytes.extend(encode_field(6, 2, conversation_id.encode("utf-8") if isinstance(conversation_id, str) else conversation_id))
-        if workspace_uri and project_id != "outside-of-project":
-            f17_bytes.extend(encode_field(7, 2, workspace_uri.encode("utf-8") if isinstance(workspace_uri, str) else workspace_uri))
-        if project_id:
-            f17_bytes.extend(encode_field(18, 2, project_id.encode("utf-8") if isinstance(project_id, str) else project_id))
-        if f17_bytes:
-            new_top.extend(encode_field(17, 2, bytes(f17_bytes)))
-
-    return bytes(new_top)
+    if workspace_uri and 9 not in present:
+        out.extend(encode_field(9, 2, new_descriptor))
+    if not raw_blob and title:
+        out.extend(encode_field(15, 2, encode_field(1, 2, title)))
+    if 17 not in present:
+        metadata = updated_metadata(b"")
+        if metadata:
+            out.extend(encode_field(17, 2, metadata))
+    return bytes(out)
 
 def get_cascade_metadata_project_id(raw_blob: bytes) -> Optional[str]:
     """
@@ -270,7 +213,7 @@ def get_cascade_metadata_project_id(raw_blob: bytes) -> Optional[str]:
                         return sv.decode("utf-8", errors="ignore")
                     elif sfn == 18 and isinstance(sv, str):
                         return sv
-    except Exception:
+    except ValueError:
         pass
     return None
 
@@ -290,39 +233,6 @@ def get_cascade_metadata_conversation_id(raw_blob: bytes) -> Optional[str]:
                         return sv.decode("utf-8", errors="ignore")
                     elif sfn == 6 and isinstance(sv, str):
                         return sv
-    except Exception:
+    except ValueError:
         pass
     return None
-
-def get_cascade_trajectory_workspace_uri(raw_blob: bytes) -> Optional[str]:
-    """
-    Extracts the workspace URI from Field 9 or Field 17 Subfield 7 of CascadeTrajectorySummary.
-    """
-    if not raw_blob:
-        return None
-    try:
-        fields = decode_proto_fields(raw_blob)
-        # First check top-level Field 9
-        for fn, wire, val in fields:
-            if fn == 9 and wire == 2 and isinstance(val, bytes):
-                subfields = decode_proto_fields(val)
-                for sfn, sw, sv in subfields:
-                    if sfn == 1 and isinstance(sv, bytes):
-                        return sv.decode("utf-8", errors="ignore")
-        # Next check Field 17 Subfield 7 or Subfield 1
-        for fn, wire, val in fields:
-            if fn == 17 and wire == 2 and isinstance(val, bytes):
-                subfields = decode_proto_fields(val)
-                for sfn, sw, sv in subfields:
-                    if sfn == 7 and isinstance(sv, bytes):
-                        return sv.decode("utf-8", errors="ignore")
-                    if sfn == 1 and isinstance(sv, bytes):
-                        wdesc = decode_proto_fields(sv)
-                        for wfn, ww, wv in wdesc:
-                            if wfn == 1 and isinstance(wv, bytes):
-                                return wv.decode("utf-8", errors="ignore")
-    except Exception:
-        pass
-    return None
-
-

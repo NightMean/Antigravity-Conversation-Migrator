@@ -69,5 +69,39 @@ class TestProto(unittest.TestCase):
         self.assertEqual(get_cascade_metadata_project_id(updated), "pid-9999")
         self.assertEqual(get_cascade_metadata_conversation_id(updated), "cid-5678")
 
+    def test_unknown_fields_survive_metadata_update(self):
+        from antigravity_conversation_migrator.proto import set_cascade_metadata_project_id
+
+        descriptor = (
+            encode_field(1, 2, "file:///c:/old") + encode_field(2, 2, "file:///c:/old")
+            + encode_field(3, 2, encode_field(1, 2, "org/repo")) + encode_field(4, 2, "main")
+        )
+        second = encode_field(1, 2, "file:///c:/other")
+        fixed = encode_field(30, 1, b"\x01" * 8) + encode_field(31, 5, b"\x02" * 4) + encode_field(32, 2, "tail")
+        raw = encode_field(9, 2, descriptor) + encode_field(9, 2, second) + fixed
+
+        updated = set_cascade_metadata_project_id(
+            raw, "pid", conversation_id="cid", workspace_uri="file:///d:/new", is_workspace=lambda u: u.endswith("/old")
+        )
+        fields = decode_proto_fields(updated)
+        self.assertIn(fixed, updated)
+        descriptors = [val for fn, _, val in fields if fn == 9]
+        self.assertEqual(descriptors, [descriptor.replace(encode_field(1, 2, "file:///c:/old"), encode_field(1, 2, "file:///d:/new"), 1), second])
+
+        # Without a workspace, stored descriptors stay as they are.
+        unassigned = set_cascade_metadata_project_id(raw, "outside-of-project")
+        self.assertEqual([val for fn, _, val in decode_proto_fields(unassigned) if fn == 9], [descriptor, second])
+
+    def test_replace_ignores_nested_tag_bytes(self):
+        nested = encode_field(1, 2, encode_field(18, 2, "nested")) + encode_field(2, 2, b"\x08\x92\x01\x10")
+        raw = nested + encode_field(18, 2, "old") + encode_field(18, 2, "duplicate")
+        self.assertEqual(add_or_replace_field(raw, 18, 2, "new-value"), nested + encode_field(18, 2, "new-value"))
+
+    def test_malformed_input_raises(self):
+        good = encode_field(1, 2, "value")
+        for bad in (good[:-1], good + b"\x08", good + b"\x08\x80", good + b"\x0b", good + b"\x09\x00", b"\x08" + b"\x80" * 11):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                decode_proto_fields(bad)
+
 if __name__ == "__main__":
     unittest.main()
