@@ -84,7 +84,7 @@ All directions copy missing chats only. When you continue a chat in one applicat
 
 ### Safe by Design
 - **Process Guard**: Stops when Antigravity, Antigravity IDE, or Antigravity Manager is running, to prevent database overwrites on application shutdown. It also stops when it cannot list processes. Inside WSL it does not see Windows processes, so close Antigravity yourself.
-- **Automated Backups**: Creates timestamped snapshot backups of every database and JSON state file before performing any modifications.
+- **Automated Backups**: Creates timestamped backups of the index databases and state files, including changes that are still in SQLite `-wal` files, before performing any modifications.
 - **Safe Dry Run**: Supports full simulation via `--dry-run`, which counts the planned file copies, project creations, and database writes without modifying any data.
 - **Detached Launching**: Launches the external Antigravity process completely detached with `DEVNULL` streams to prevent console log inheritance.
 
@@ -184,7 +184,28 @@ Before writing any changes, the tool generates timestamped backups in the respec
 | `agyhub_summaries_proto.pb` | `agyhub_summaries_proto.pb.backup_YYYYMMDD_HHMMSS` | Preserves 2.0 binary Protobuf search index |
 | `app_storage.json` | `app_storage.json.backup_YYYYMMDD_HHMMSS` | Preserves 2.0 workspace and project list |
 
-To revert any migration run, close Antigravity and restore the backup files by removing the `.backup_timestamp` suffix.
+| `conversations/*.db` | `trajectory_metadata.backup_YYYYMMDD_HHMMSS.jsonl` in `~/.gemini/antigravity/` | Preserves the original metadata of each chat file that gets a project ID |
+
+The tool does not copy complete chat files, because they can need many gigabytes. It only changes the metadata record of a chat, and saves that record first. Files that the tool adds, such as copied chats and new project configs, have no backup.
+
+### Restore a Backup
+
+1. Close Antigravity.
+2. Delete `state.vscdb-wal`, `state.vscdb-shm`, `conversation_summaries.db-wal`, and `conversation_summaries.db-shm` beside the databases that you restore. Otherwise SQLite applies newer changes to the restored file and can damage it.
+3. Replace each file with its backup: remove the `.backup_YYYYMMDD_HHMMSS` suffix.
+4. To restore the chat metadata, run this script with the path of the `.jsonl` file:
+
+```python
+import base64, json, pathlib, sqlite3, sys
+
+backup = pathlib.Path(sys.argv[1])
+for line in backup.read_text(encoding="utf-8").splitlines():
+    item = json.loads(line)
+    conn = sqlite3.connect(backup.parent / "conversations" / f"{item['conversation_id']}.db")
+    conn.execute("UPDATE trajectory_metadata_blob SET data = ? WHERE id = 'main'", (base64.b64decode(item["data"]),))
+    conn.commit()
+    conn.close()
+```
 
 ## Testing
 

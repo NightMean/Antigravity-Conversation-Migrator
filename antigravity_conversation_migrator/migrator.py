@@ -14,6 +14,7 @@ import sys
 import re
 import json
 import sqlite3
+import time
 import base64
 import uuid
 import urllib.parse
@@ -32,7 +33,7 @@ from .proto import (
     get_cascade_metadata_conversation_id,
 )
 from .paths import AntigravityPaths, canonicalize_workspace_uri
-from .files import PARTIAL_SUFFIX, SQLITE_SIDECARS, content_signature, copy_file, copy_folder, sqlite_readonly_uri
+from .files import PARTIAL_SUFFIX, SQLITE_SIDECARS, content_signature, copy_file, copy_folder, open_snapshot, sqlite_readonly_uri, write_atomic
 
 def copy_directory_files(
     src_dir: Path, dst_dir: Path, is_dir: bool = False, dry_run: bool = False, errors: Optional[List[str]] = None
@@ -118,6 +119,9 @@ class Migrator:
         # Problems met during a run. Errors mean the migration is incomplete.
         self.errors: List[str] = []
         self.warnings: List[str] = []
+        self.backup_stamp = time.strftime("%Y%m%d_%H%M%S")
+        # Backups made during the migration, in addition to AntigravityPaths.create_backups().
+        self.backup_files: List[Path] = []
 
     @staticmethod
     def _note(target: List[str], message: str) -> None:
@@ -587,8 +591,7 @@ class Migrator:
                                 "resources": [res_item]
                             }
                         }
-                        with open(pfile, "w", encoding="utf-8") as pf:
-                            json.dump(proj_data, pf, indent=2)
+                        write_atomic(pfile, json.dumps(proj_data, indent=2).encode("utf-8"))
             except Exception as e:
                 self._note(self.errors, f"Could not create project configs in {self.paths.config_projects_dir}: {e}")
 
@@ -627,6 +630,7 @@ class Migrator:
         # 4. Update conversations
         convs_updated = 0
         damaged = set()
+        project_of_chat = {}
 
         for cid, title, preview, ws_json, pid, raw in all_convs:
             canonical_ws = detected_ws_map[cid]
@@ -651,6 +655,8 @@ class Migrator:
                 self._note(self.warnings, f"Skipped {cid}: its stored summary is damaged ({e}).")
                 damaged.add(cid)
                 continue
+            if new_pid != "outside-of-project":
+                project_of_chat[cid] = new_pid
 
             needs_pid = bool(pid != target_pid or current_proto_pid != target_pid)
             needs_ws = bool(ws_json != new_ws_json)
@@ -677,25 +683,12 @@ class Migrator:
                         except sqlite3.Error as e:
                             self._note(self.errors, f"Search index not updated: {e}")
 
-                    # Update individual conversation file trajectory_metadata_blob
-                    c_file = self.paths.ag2_conversations / f"{cid}.db"
-                    if c_file.exists() and new_pid and new_pid != "outside-of-project":
-                        try:
-                            with closing(sqlite3.connect(c_file)) as cdb:
-                                ccur = cdb.cursor()
-                                ccur.execute("SELECT data FROM trajectory_metadata_blob WHERE id = 'main'")
-                                row_blob = ccur.fetchone()
-                                if row_blob and row_blob[0]:
-                                    updated_blob = add_or_replace_field(row_blob[0], 18, 2, new_pid)
-                                    ccur.execute("UPDATE trajectory_metadata_blob SET data = ? WHERE id = 'main'", (updated_blob,))
-                                    cdb.commit()
-                        except ValueError as e:
-                            self._note(self.warnings, f"Skipped project update in {c_file.name}: its metadata is damaged ({e}).")
-                        except Exception as e:
-                            self._note(self.errors, f"Could not update project in {c_file.name}: {e}")
-
         if not dry_run:
             conn.commit()
+
+            # Checked for every assigned chat: an update that failed in an earlier run is repeated.
+            for cid, pid in project_of_chat.items():
+                self._bind_chat_file(cid, pid)
 
             # Update agyhub_summaries_proto.pb from conversation_summaries. Entries without a row stay.
             if self.paths.ag2_agyhub_pb.exists():
@@ -717,8 +710,7 @@ class Migrator:
                             new_pb.extend(encode_field(1, 2, encode_field(1, 2, cid_val) + encode_field(2, 2, raw_bytes)))
 
                     if new_pb != old_pb:
-                        with open(self.paths.ag2_agyhub_pb, "wb") as f:
-                            f.write(new_pb)
+                        write_atomic(self.paths.ag2_agyhub_pb, bytes(new_pb))
                 except Exception as e:
                     self._note(self.errors, f"Could not update {self.paths.ag2_agyhub_pb.name}: {e}")
 
@@ -728,8 +720,7 @@ class Migrator:
                     with open(self.paths.ag2_app_storage, "r", encoding="utf-8") as f:
                         st_data = json.load(f)
                     st_data["projectsOrder"] = json.dumps(updated_order)
-                    with open(self.paths.ag2_app_storage, "w", encoding="utf-8") as f:
-                        json.dump(st_data, f, indent=2)
+                    write_atomic(self.paths.ag2_app_storage, json.dumps(st_data, indent=2).encode("utf-8"))
                 except Exception as e:
                     self._note(self.errors, f"Could not update {self.paths.ag2_app_storage.name}: {e}")
 
@@ -738,6 +729,52 @@ class Migrator:
             "convs_updated": convs_updated,
             "total_sidebar_projects": len(updated_order),
         }
+
+    @staticmethod
+    def _read_unbound_metadata(conn: sqlite3.Connection) -> Optional[bytes]:
+        """Returns the metadata blob of a chat file when it has no project yet."""
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'trajectory_metadata_blob'").fetchone():
+            return None
+        row = conn.execute("SELECT data FROM trajectory_metadata_blob WHERE id = 'main'").fetchone()
+        if not row or not row[0]:
+            return None
+        bound = {val for fn, _, val in decode_proto_fields(row[0]) if fn == 18}
+        return row[0] if bound <= {b"", b"outside-of-project"} else None
+
+    def _bind_chat_file(self, cid: str, pid: str) -> None:
+        """Writes the project ID into the metadata of an unassigned chat file."""
+        c_file = self.paths.ag2_conversations / f"{cid}.db"
+        if not c_file.exists():
+            return
+        try:
+            with closing(open_snapshot(c_file)) as cdb:
+                if self._read_unbound_metadata(cdb) is None:
+                    return
+            with closing(sqlite3.connect(c_file, isolation_level=None)) as cdb:
+                cdb.execute("BEGIN IMMEDIATE")
+                blob = self._read_unbound_metadata(cdb)
+                if blob is None:
+                    return
+                self._backup_metadata(cid, blob)
+                cdb.execute(
+                    "UPDATE trajectory_metadata_blob SET data = ? WHERE id = 'main'",
+                    (add_or_replace_field(blob, 18, 2, pid),)
+                )
+                cdb.execute("COMMIT")
+        except ValueError as e:
+            self._note(self.warnings, f"Skipped project update in {c_file.name}: its metadata is damaged ({e}).")
+        except (OSError, sqlite3.Error) as e:
+            self._note(self.errors, f"Could not update project in {c_file.name}: {e}")
+
+    def _backup_metadata(self, cid: str, blob: bytes) -> None:
+        """Saves the original blob. A copy of every chat database could need many gigabytes."""
+        backup = self.paths.ag2_gemini / f"trajectory_metadata.backup_{self.backup_stamp}.jsonl"
+        with open(backup, "a", encoding="utf-8") as f:
+            f.write(json.dumps({"conversation_id": cid, "data": base64.b64encode(blob).decode("ascii")}) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        if backup not in self.backup_files:
+            self.backup_files.append(backup)
 
     def migrate_2_to_ide(self, dry_run: bool = False, chats_only: bool = False) -> Dict[str, Any]:
         """

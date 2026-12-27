@@ -1,4 +1,6 @@
+import functools
 import unittest
+from unittest import mock
 import tempfile
 import sqlite3
 import json
@@ -15,6 +17,7 @@ RECENT_KEY = "history.recentlyOpenedPathsList"
 class TestMigrator(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
         self.tmp_path = Path(self.tmp.name)
 
         # Mock directory structure
@@ -96,9 +99,6 @@ class TestMigrator(unittest.TestCase):
         conn3.execute("CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value TEXT)")
         conn3.commit()
         conn3.close()
-
-    def tearDown(self):
-        self.tmp.cleanup()
 
     def test_migrate_ide_to_2_promotion(self):
         migrator = Migrator(paths=self.paths)
@@ -209,6 +209,43 @@ class TestMigrator(unittest.TestCase):
         data = self.paths.ag2_agyhub_pb.read_bytes()
         self.assertTrue(data.startswith(orphan))
         self.assertIn(b"conv-1234", data[len(orphan):])
+
+    def test_backups_include_pending_wal_changes(self):
+        with closing(sqlite3.connect(self.paths.ide_vscdb)) as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("INSERT INTO ItemTable VALUES ('k', 'v')")
+            conn.commit()
+            backup = next(b for b in self.paths.create_backups() if b.parent == self.paths.ide_vscdb.parent)
+        self.assertEqual(self.read_item(backup, "k"), "v")
+
+    def test_locked_chat_file_is_updated_by_the_next_run(self):
+        original = encode_field(6, 2, "conv-1234") + encode_field(18, 2, "outside-of-project")
+        chat = self.paths.ag2_conversations / "conv-1234.db"
+        lock = sqlite3.connect(chat, isolation_level=None)
+        self.addCleanup(lock.close)
+        lock.execute("CREATE TABLE trajectory_metadata_blob (id TEXT, data BLOB)")
+        lock.execute("INSERT INTO trajectory_metadata_blob VALUES ('main', ?)", (original,))
+
+        lock.execute("BEGIN EXCLUSIVE")
+        migrator = Migrator(paths=self.paths)
+        with mock.patch.object(sqlite3, "connect", functools.partial(sqlite3.connect, timeout=0)):
+            migrator.migrate_ide_to_2()
+        lock.execute("ROLLBACK")
+        self.assertEqual(len(migrator.errors), 1)
+
+        migrator = Migrator(paths=self.paths)
+        migrator.migrate_ide_to_2()
+        self.assertEqual(migrator.errors, [])
+        blob = lock.execute("SELECT data FROM trajectory_metadata_blob").fetchone()[0]
+        project_id = next(self.paths.config_projects_dir.glob("*.json")).stem
+        self.assertEqual(blob, encode_field(6, 2, "conv-1234") + encode_field(18, 2, project_id))
+        saved = json.loads(migrator.backup_files[0].read_text(encoding="utf-8"))
+        self.assertEqual((saved["conversation_id"], base64.b64decode(saved["data"])), ("conv-1234", original))
+
+        # A chat that has a project keeps it.
+        migrator = Migrator(paths=self.paths)
+        migrator.migrate_ide_to_2()
+        self.assertEqual(migrator.backup_files, [])
 
     def test_detect_workspace_multi_uri(self):
         migrator = Migrator(paths=self.paths)

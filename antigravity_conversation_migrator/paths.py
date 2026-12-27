@@ -10,12 +10,13 @@ import csv
 import os
 import re
 import sys
-import shutil
 import time
 import urllib.parse
 import subprocess
 from pathlib import Path
 from typing import Optional, List, Dict, Tuple, Any
+
+from .files import copy_file
 
 def get_appdata_dir() -> Path:
     """Returns Roaming AppData on Windows, ~/Library/Application Support on macOS, or ~/.config on Linux."""
@@ -293,7 +294,7 @@ class AntigravityPaths:
         return self.gemini / "config" / "projects"
 
     def create_backups(self, dry_run: bool = False) -> List[Path]:
-        """Creates timestamped backups of all authoritative database files."""
+        """Creates timestamped backups of all authoritative database files, including pending -wal changes."""
         stamp = time.strftime("%Y%m%d_%H%M%S")
         backed_up = []
         files_to_backup = [
@@ -308,7 +309,7 @@ class AntigravityPaths:
                 dst = f.with_name(f"{f.name}.backup_{stamp}")
                 backed_up.append(dst)
                 if not dry_run:
-                    shutil.copy2(f, dst)
+                    copy_file(f, dst)
         return backed_up
 
     def get_executable_path(self, target: str) -> Optional[Path]:

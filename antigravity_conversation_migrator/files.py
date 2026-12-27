@@ -70,6 +70,20 @@ def copy_folder(src: Path, dst: Path) -> None:
     finally:
         shutil.rmtree(partial, ignore_errors=True)
 
+def write_atomic(path: Path, data: bytes) -> None:
+    """Replaces a file in one step, so that a crash or a full disk cannot leave it truncated."""
+    partial = sidecar(path, PARTIAL_SUFFIX)
+    try:
+        with open(partial, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        if path.exists():
+            shutil.copymode(path, partial)
+        os.replace(partial, path)
+    finally:
+        partial.unlink(missing_ok=True)
+
 def content_signature(path: Path) -> Optional[Any]:
     """Returns a cheap value that changes when a chat grows, or None when the file is not readable."""
     try:

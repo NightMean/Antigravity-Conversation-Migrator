@@ -92,6 +92,8 @@ def run_migration_flow(paths: AntigravityPaths, direction: str, dry_run: bool, f
 
     # 4. Completion
     print("\n[4/4] Summary:")
+    for b in migrator.backup_files:
+        print(f"    Also backed up: {b}")
     for w in migrator.warnings:
         print(f"[!] WARNING: {w}")
     if migrator.errors:
