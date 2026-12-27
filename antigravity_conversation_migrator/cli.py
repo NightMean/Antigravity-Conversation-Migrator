@@ -37,7 +37,7 @@ def print_banner(dry_run: bool = False, direction: Optional[str] = None, chats_o
         print(f"  Direction: {direction}{mode_str}")
     print("=" * 70)
 
-def run_migration_flow(paths: AntigravityPaths, direction: str, dry_run: bool, force: bool, chats_only: bool = False):
+def run_migration_flow(paths: AntigravityPaths, direction: str, dry_run: bool, force: bool, chats_only: bool = False, prompt: bool = True):
     print_banner(dry_run=dry_run, direction=direction, chats_only=chats_only)
 
     # 1. Process Guard
@@ -107,7 +107,7 @@ def run_migration_flow(paths: AntigravityPaths, direction: str, dry_run: bool, f
         print("    You can now open Antigravity to see all your migrated projects and chats.")
 
         # Interactive executable launch prompt
-        if sys.stdin.isatty():
+        if prompt and sys.stdin.isatty():
             if direction == "ide-to-2":
                 exe_path = paths.get_executable_path("ag2")
                 app_name = "Antigravity 2.0"
@@ -121,7 +121,7 @@ def run_migration_flow(paths: AntigravityPaths, direction: str, dry_run: bool, f
             if exe_path and exe_path.exists():
                 try:
                     launch = input(f"\nWould you like to launch {app_name} now? [Y/n]: ").strip().lower()
-                    if launch != "n":
+                    if launch in ("", "y", "yes"):
                         print(f"Launching {app_name} ({exe_path})...")
                         creationflags = 0
                         if os.name == "nt":
@@ -135,6 +135,8 @@ def run_migration_flow(paths: AntigravityPaths, direction: str, dry_run: bool, f
                             close_fds=True
                         )
                         return "launched"
+                except (KeyboardInterrupt, EOFError):
+                    print()
                 except Exception as e:
                     print(f"Note: Could not launch executable automatically: {e}")
             elif exe_path is None:
@@ -227,11 +229,7 @@ def run_interactive_menu():
         print("  [7] Configure Custom Paths / Overrides")
         print("  [0] Exit")
 
-        try:
-            choice = input("\nEnter choice [0-7] (default: 1): ").strip()
-        except (KeyboardInterrupt, EOFError):
-            print("\nExiting.")
-            break
+        choice = input("\nEnter choice [0-7] (default: 1): ").strip()
 
         if not choice:
             choice = "1"
@@ -361,7 +359,10 @@ def main():
 
     # If no flags are provided and user launched interactively from terminal:
     if len(sys.argv) == 1 and not args.non_interactive:
-        run_interactive_menu()
+        try:
+            run_interactive_menu()
+        except (KeyboardInterrupt, EOFError):
+            print("\nExiting.")
         return
 
     # CLI mode
@@ -375,7 +376,7 @@ def main():
         sys.exit(0 if print_status_report(paths) else 1)
 
     direction = args.direction or "ide-to-2"
-    result = run_migration_flow(paths, direction=direction, dry_run=args.dry_run, force=args.force, chats_only=args.chats_only)
+    result = run_migration_flow(paths, direction=direction, dry_run=args.dry_run, force=args.force, chats_only=args.chats_only, prompt=not args.non_interactive)
     sys.exit(0 if result else 1)
 
 if __name__ == "__main__":
