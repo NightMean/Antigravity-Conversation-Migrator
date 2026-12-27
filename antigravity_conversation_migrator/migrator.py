@@ -723,12 +723,16 @@ class Migrator:
     def _read_project_config(pfile: Path) -> Tuple[str, str, str]:
         """Returns (id, name, folder URI) of a project config. Missing values are empty."""
         pdata = json.loads(pfile.read_text(encoding="utf-8"))
-        if not isinstance(pdata, dict):
-            raise ValueError(f"expected an object, found {type(pdata).__name__}")
-        resources = (pdata.get("projectResources") or {}).get("resources") or [{}]
-        first = resources[0]
-        uri = first.get("folderUri") or (first.get("gitFolder") or {}).get("folderUri")
-        return pdata.get("id") or "", pdata.get("name") or "", uri or ""
+        try:
+            resources = (pdata.get("projectResources") or {}).get("resources") or [{}]
+            first = resources[0]
+            uri = first.get("folderUri") or (first.get("gitFolder") or {}).get("folderUri")
+            values = pdata.get("id") or "", pdata.get("name") or "", uri or ""
+        except (AttributeError, KeyError, TypeError) as e:
+            raise ValueError(f"unexpected structure ({e})")
+        if not all(isinstance(value, str) for value in values):
+            raise ValueError("id, name and folderUri must be text")
+        return values
 
     def _set_aside_config(self, pfile: Path) -> None:
         """Moves the config of a ghost project to a backup folder, where 2.0 does not read it."""

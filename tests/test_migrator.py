@@ -367,6 +367,8 @@ class TestMigrator(unittest.TestCase):
             data = {"id": pid, "name": name, "projectResources": {"resources": [{"folderUri": uri}]} if uri else {}}
             (self.paths.config_projects_dir / f"{pid}.json").write_text(json.dumps(data), encoding="utf-8")
         (self.paths.config_projects_dir / "unreadable.json").write_text("{", encoding="utf-8")
+        odd = {"id": "odd-shape", "name": "Odd", "projectResources": {"resources": ["text"]}}
+        (self.paths.config_projects_dir / "odd-shape.json").write_text(json.dumps(odd), encoding="utf-8")
         order = ["no-folder", "ghost", "unknown", "missing-folder", "unreadable"]
         self.paths.ag2_app_storage.write_text(json.dumps({"projectsOrder": json.dumps(order)}), encoding="utf-8")
         with closing(sqlite3.connect(self.paths.ag2_conv_db)) as conn:
@@ -379,7 +381,8 @@ class TestMigrator(unittest.TestCase):
             result = migrator.migrate_ide_to_2()
 
         kept = {p.stem for p in self.paths.config_projects_dir.iterdir()}
-        self.assertEqual(kept, {*configs, "unreadable"} - {"ghost"})
+        self.assertEqual(kept, {*configs, "unreadable", "odd-shape"} - {"ghost"})
+        self.assertEqual([w.split(":")[0] for w in migrator.warnings], [f"Ignored project config {n}.json" for n in ("odd-shape", "unreadable")])
         self.assertEqual([p.name for p in migrator.backup_files[0].iterdir()], ["ghost.json"])
         self.assertEqual(result["new_projects_promoted"], 0)
         stored = json.loads(json.loads(self.paths.ag2_app_storage.read_text(encoding="utf-8"))["projectsOrder"])
