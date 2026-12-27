@@ -389,9 +389,20 @@ class TestMigrator(unittest.TestCase):
         self.assertEqual(stored, ["no-folder", "missing-folder", "unreadable", "ghost-with-chat", "renamed"])
 
     def test_project_config_json_generation(self):
+        with closing(sqlite3.connect(self.paths.ag2_conv_db)) as conn:
+            conn.execute(
+                "INSERT INTO conversation_summaries (conversation_id, workspace_uris) VALUES ('space', ?)",
+                (json.dumps(["file:///q%3A/Work/My%20App"]),)
+            )
+            conn.commit()
         migrator = Migrator(paths=self.paths)
         res = migrator.migrate_ide_to_2(dry_run=False)
-        self.assertEqual(res["new_projects_promoted"], 1)
+        self.assertEqual(res["new_projects_promoted"], 2)
+
+        # Version 0.7.0 created this ID. A different one would duplicate the project after an upgrade.
+        with_space = self.paths.config_projects_dir / "796a7359-df66-5549-8a7c-b4c9b182091c.json"
+        self.assertEqual(json.loads(with_space.read_text(encoding="utf-8"))["name"], "My App")
+        with_space.unlink()
 
         # Check config JSON was generated
         json_files = list(self.paths.config_projects_dir.glob("*.json"))
