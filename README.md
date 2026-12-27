@@ -20,7 +20,7 @@ A zero-dependency, bidirectional conversation history, session, and workspace mi
 
 ## Quick Start
 
-The recommended way to run the migrator is in interactive mode. It automatically detects your Antigravity installations, checks for active processes, displays your conversation statistics, and guides you step-by-step.
+The recommended way to run the migrator is in interactive mode. It automatically detects your Antigravity installations, checks for active processes, and guides you step-by-step.
 
 ### Prerequisites
 
@@ -37,9 +37,9 @@ python migrator.py
 
 When launched without arguments, the interactive assistant will:
 1. Scan standard installation locations for Antigravity IDE (1.x) and Antigravity 2.0.
-2. Check for running Antigravity processes to ensure data is not overwritten by Electron in-memory caches.
-3. Display discovered session and conversation counts for each environment.
-4. Prompt you to select your desired migration mode (Full: Chats + Projects, Chats Only: No Projects, 2.0 to IDE, or Bidirectional Sync), run a simulation preview (`dry-run`), or specify custom paths.
+2. Show the detected folders, and conversation counts on request.
+3. Prompt you to select your desired migration mode (Full: Chats + Projects, Chats Only: No Projects, 2.0 to IDE, or Bidirectional Sync), run a simulation preview (`dry-run`), or specify custom paths.
+4. Check for running Antigravity processes before a migration, to ensure data is not overwritten by Electron in-memory caches.
 
 ## Overview & Architecture Shift
 
@@ -52,7 +52,7 @@ Antigravity 2.0 introduces an entirely redesigned storage architecture and proje
 | **Conversation Index** | Base64 Protobuf map in `state.vscdb` (`trajectorySummaries`) | SQLite database (`conversation_summaries.db`) and binary proto (`agyhub_summaries_proto.pb`) | Adds 2.0 conversations to the IDE index, and updates existing 2.0 summaries |
 | **Workspace Model** | Folder URI keyed map | First-Class Projects with dedicated `project_id` UUIDs | Deterministic `UUIDv5` generation and Protobuf Field 18 binding |
 | **Project Registry & Config** | Implicit folder associations | Authoritative config files (`~/.gemini/config/projects/*.json`) and `projectsOrder` in `app_storage.json` | Automatic generation of 2.0 project JSON configs and sidebar registry order |
-| **Session Storage** | `~/.gemini/antigravity-ide/conversations/` and `brain/` | `~/.gemini/antigravity/conversations/` and `brain/` | Automatic file replication and synchronization |
+| **Session Storage** | `~/.gemini/antigravity-ide/conversations/` and `brain/` | `~/.gemini/antigravity/conversations/` and `brain/` | Copies missing files and folders |
 | **Process Cache** | In-memory Electron SQLite cache | In-memory Electron SQLite cache | Pre-flight process guard and timestamped file backups |
 
 ## Features
@@ -61,7 +61,9 @@ Antigravity 2.0 introduces an entirely redesigned storage architecture and proje
 - **IDE to 2.0 (`ide-to-2`)**: Copies legacy IDE conversation files into 2.0, assigns indexed conversations to projects, updates the binary search index, and registers workspaces. The migrator does not create rows in `conversation_summaries.db`. Antigravity 2.0 owns that index, and the result shows chats without a row as "Copied, not yet indexed by 2.0". If 2.0 indexes them later, run the migration again to assign their projects.
 - **Chats-Only Mode (`--chats-only`)**: Migrates conversation sessions, transcripts, and histories without promoting workspaces to First-Class Project entities or editing project registries. Chats remain unassigned under "outside of project".
 - **2.0 to IDE (`2-to-ide`)**: Backports conversations and sessions created in Antigravity 2.0 into the IDE's `state.vscdb` Protobuf schema, enabling complete portability back to 1.x.
-- **Two-Way Synchronization (`both`)**: Keeps both environments in sync without creating duplicate conversation entries.
+- **Two-Way Synchronization (`both`)**: Copies the chats that are missing on each side without creating duplicate conversation entries.
+
+All directions copy missing chats only. When you continue a chat in one application after the migration, the copy in the other application does not change. The result counts these chats as "On both sides but different (kept)".
 
 ### First-Class Project Promotion & Verification
 - Identifies unassigned workspace folders and elevates them into first-class Project entities in the Antigravity 2.0 sidebar.
@@ -83,7 +85,7 @@ Antigravity 2.0 introduces an entirely redesigned storage architecture and proje
 ### Safe by Design
 - **Process Guard**: Stops when Antigravity, Antigravity IDE, or Antigravity Manager is running, to prevent database overwrites on application shutdown. It also stops when it cannot list processes. Inside WSL it does not see Windows processes, so close Antigravity yourself.
 - **Automated Backups**: Creates timestamped snapshot backups of every database and JSON state file before performing any modifications.
-- **Safe Dry Run**: Supports full simulation via `--dry-run`, detailing all file copies, project creations, and database writes without modifying any files.
+- **Safe Dry Run**: Supports full simulation via `--dry-run`, which counts the planned file copies, project creations, and database writes without modifying any data.
 - **Detached Launching**: Launches the external Antigravity process completely detached with `DEVNULL` streams to prevent console log inheritance.
 
 ## Architecture

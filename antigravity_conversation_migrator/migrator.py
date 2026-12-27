@@ -14,7 +14,6 @@ import sys
 import re
 import json
 import sqlite3
-import shutil
 import base64
 import uuid
 import urllib.parse
@@ -32,26 +31,51 @@ from .proto import (
     get_cascade_metadata_project_id,
     get_cascade_metadata_conversation_id,
 )
-from .paths import AntigravityPaths, canonicalize_workspace_uri, sqlite_readonly_uri
+from .paths import AntigravityPaths, canonicalize_workspace_uri
+from .files import PARTIAL_SUFFIX, SQLITE_SIDECARS, content_signature, copy_file, copy_folder, sqlite_readonly_uri
 
-def copy_directory_files(src_dir: Path, dst_dir: Path, is_dir: bool = False, dry_run: bool = False) -> int:
-    """Copies missing files or subdirectories from src_dir to dst_dir."""
+def copy_directory_files(
+    src_dir: Path, dst_dir: Path, is_dir: bool = False, dry_run: bool = False, errors: Optional[List[str]] = None
+) -> int:
+    """
+    Copies missing files (and subdirectories when is_dir is True) from src_dir to dst_dir.
+    A failed item is added to errors and does not stop the others.
+    """
     if not src_dir.exists():
         return 0
     if not dry_run:
         dst_dir.mkdir(parents=True, exist_ok=True)
-    
+
     copied = 0
     for item in src_dir.iterdir():
         target = dst_dir / item.name
-        if not target.exists():
-            copied += 1
-            if not dry_run:
-                if is_dir and item.is_dir():
-                    shutil.copytree(item, target)
-                elif item.is_file():
-                    shutil.copy2(item, target)
+        # Changes in SQLite sidecar files are copied together with their database.
+        if target.exists() or item.name.endswith((*SQLITE_SIDECARS, PARTIAL_SUFFIX, ".orphaned")):
+            continue
+        if item.is_dir() and not is_dir:
+            continue
+        if not dry_run:
+            try:
+                copy_folder(item, target) if item.is_dir() else copy_file(item, target)
+            except (OSError, sqlite3.Error) as e:
+                if errors is None:
+                    raise
+                errors.append(f"Could not copy {item}: {e}")
+                continue
+        copied += 1
     return copied
+
+def count_differing_files(dir_a: Path, dir_b: Path) -> int:
+    """Counts conversation files that exist in both folders but do not have the same content size."""
+    if not dir_a.exists() or not dir_b.exists():
+        return 0
+    differing = 0
+    for item in dir_a.iterdir():
+        other = dir_b / item.name
+        if item.suffix in (".db", ".pb") and other.is_file():
+            pair = content_signature(item), content_signature(other)
+            differing += None not in pair and pair[0] != pair[1]
+    return differing
 
 def parse_uris(ws_json: Optional[str]) -> List[str]:
     """Parses a workspace_uris column. It can hold NULL, "" or JSON null besides a list."""
@@ -153,6 +177,7 @@ class Migrator:
         results = {
             "direction": "IDE -> 2.0",
             "copied_conv_files": 0,
+            "differing_conv_files": 0,
             "copied_brain_dirs": 0,
             "copied_workspace_storage": 0,
             "new_projects_promoted": 0,
@@ -163,13 +188,14 @@ class Migrator:
 
         # 1. Copy raw conversation .db files & brain directories
         results["copied_conv_files"] = copy_directory_files(
-            self.paths.ide_conversations, self.paths.ag2_conversations, is_dir=False, dry_run=dry_run
+            self.paths.ide_conversations, self.paths.ag2_conversations, is_dir=False, dry_run=dry_run, errors=self.errors
         )
+        results["differing_conv_files"] = count_differing_files(self.paths.ide_conversations, self.paths.ag2_conversations)
         results["copied_brain_dirs"] = copy_directory_files(
-            self.paths.ide_brain, self.paths.ag2_brain, is_dir=True, dry_run=dry_run
+            self.paths.ide_brain, self.paths.ag2_brain, is_dir=True, dry_run=dry_run, errors=self.errors
         )
         results["copied_workspace_storage"] = copy_directory_files(
-            self.paths.ide_workspace_storage, self.paths.ag2_workspace_storage, is_dir=True, dry_run=dry_run
+            self.paths.ide_workspace_storage, self.paths.ag2_workspace_storage, is_dir=True, dry_run=dry_run, errors=self.errors
         )
 
         # 2. Merge state.vscdb entries
@@ -720,6 +746,7 @@ class Migrator:
         results = {
             "direction": "2.0 -> IDE",
             "copied_conv_files": 0,
+            "differing_conv_files": 0,
             "copied_brain_dirs": 0,
             "copied_workspace_storage": 0,
             "indexed_in_ide": 0,
@@ -727,13 +754,14 @@ class Migrator:
 
         # 1. Copy raw files from 2.0 back to IDE
         results["copied_conv_files"] = copy_directory_files(
-            self.paths.ag2_conversations, self.paths.ide_conversations, is_dir=False, dry_run=dry_run
+            self.paths.ag2_conversations, self.paths.ide_conversations, is_dir=False, dry_run=dry_run, errors=self.errors
         )
+        results["differing_conv_files"] = count_differing_files(self.paths.ide_conversations, self.paths.ag2_conversations)
         results["copied_brain_dirs"] = copy_directory_files(
-            self.paths.ag2_brain, self.paths.ide_brain, is_dir=True, dry_run=dry_run
+            self.paths.ag2_brain, self.paths.ide_brain, is_dir=True, dry_run=dry_run, errors=self.errors
         )
         results["copied_workspace_storage"] = copy_directory_files(
-            self.paths.ag2_workspace_storage, self.paths.ide_workspace_storage, is_dir=True, dry_run=dry_run
+            self.paths.ag2_workspace_storage, self.paths.ide_workspace_storage, is_dir=True, dry_run=dry_run, errors=self.errors
         )
 
         # 2. Synchronize 2.0 state into IDE state.vscdb
