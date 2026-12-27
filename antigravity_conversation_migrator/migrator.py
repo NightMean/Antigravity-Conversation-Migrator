@@ -33,7 +33,7 @@ from .proto import (
     get_cascade_metadata_conversation_id,
     get_cascade_trajectory_workspace_uri,
 )
-from .paths import AntigravityPaths, normalize_workspace_uri, canonicalize_workspace_uri
+from .paths import AntigravityPaths, canonicalize_workspace_uri, sqlite_readonly_uri
 
 def copy_directory_files(src_dir: Path, dst_dir: Path, is_dir: bool = False, dry_run: bool = False) -> int:
     """Copies missing files or subdirectories from src_dir to dst_dir."""
@@ -83,7 +83,7 @@ class Migrator:
         # IDE index check
         if self.paths.ide_vscdb.exists():
             try:
-                with closing(sqlite3.connect(f"file:{self.paths.ide_vscdb}?mode=ro", uri=True)) as conn:
+                with closing(sqlite3.connect(sqlite_readonly_uri(self.paths.ide_vscdb), uri=True)) as conn:
                     row = conn.execute("SELECT value FROM ItemTable WHERE key = 'antigravityUnifiedStateSync.trajectorySummaries'").fetchone()
                 if row and row[0]:
                     raw = base64.b64decode(row[0])
@@ -96,7 +96,7 @@ class Migrator:
         # 2.0 DB check
         if self.paths.ag2_conv_db.exists():
             try:
-                with closing(sqlite3.connect(f"file:{self.paths.ag2_conv_db}?mode=ro", uri=True)) as conn:
+                with closing(sqlite3.connect(sqlite_readonly_uri(self.paths.ag2_conv_db), uri=True)) as conn:
                     cur = conn.cursor()
                     cur.execute("SELECT count(*) FROM conversation_summaries")
                     report["ag2_indexed_convs"] = cur.fetchone()[0]
@@ -164,8 +164,8 @@ class Migrator:
 
     def _merge_vscdb_ide_to_2(self, dry_run: bool = False):
         """Merges trajectorySummaries, sidebarWorkspaces, and recentlyOpenedPathsList into 2.0 state.vscdb."""
-        with closing(sqlite3.connect(f"file:{self.paths.ide_vscdb}?mode=ro", uri=True)) as conn_ide, \
-                closing(sqlite3.connect(self.paths.ag2_vscdb if not dry_run else f"file:{self.paths.ag2_vscdb}?mode=ro", uri=dry_run)) as conn_ag2:
+        with closing(sqlite3.connect(sqlite_readonly_uri(self.paths.ide_vscdb), uri=True)) as conn_ide, \
+                closing(sqlite3.connect(self.paths.ag2_vscdb if not dry_run else sqlite_readonly_uri(self.paths.ag2_vscdb), uri=dry_run)) as conn_ag2:
             self._merge_vscdb(conn_ide, conn_ag2, dry_run)
 
     def _merge_vscdb(self, conn_ide: sqlite3.Connection, conn_ag2: sqlite3.Connection, dry_run: bool):
@@ -378,7 +378,7 @@ class Migrator:
         Discovers established 2.0 projects, canonicalizes workspaces, generates deterministic
         UUIDs for unassigned workspaces, stamps Field 18 into conversation blobs, and updates projectsOrder.
         """
-        with closing(sqlite3.connect(self.paths.ag2_conv_db if not dry_run else f"file:{self.paths.ag2_conv_db}?mode=ro", uri=dry_run)) as conn:
+        with closing(sqlite3.connect(self.paths.ag2_conv_db if not dry_run else sqlite_readonly_uri(self.paths.ag2_conv_db), uri=dry_run)) as conn:
             return self._promote_projects(conn, dry_run)
 
     def _promote_projects(self, conn: sqlite3.Connection, dry_run: bool) -> Dict[str, int]:
@@ -676,10 +676,10 @@ class Migrator:
 
     def _sync_ag2_db_into_ide_vscdb(self, dry_run: bool = False) -> int:
         """Reads conversations from 2.0 database and merges them into IDE state.vscdb."""
-        with closing(sqlite3.connect(f"file:{self.paths.ag2_conv_db}?mode=ro", uri=True)) as conn_ag2:
+        with closing(sqlite3.connect(sqlite_readonly_uri(self.paths.ag2_conv_db), uri=True)) as conn_ag2:
             ag2_convs = dict(conn_ag2.execute("SELECT conversation_id, raw_summary FROM conversation_summaries WHERE raw_summary IS NOT NULL"))
 
-        with closing(sqlite3.connect(self.paths.ide_vscdb if not dry_run else f"file:{self.paths.ide_vscdb}?mode=ro", uri=dry_run)) as conn_ide:
+        with closing(sqlite3.connect(self.paths.ide_vscdb if not dry_run else sqlite_readonly_uri(self.paths.ide_vscdb), uri=dry_run)) as conn_ide:
             return self._merge_ide_index(conn_ide, ag2_convs, dry_run)
 
     def _merge_ide_index(self, conn_ide: sqlite3.Connection, ag2_convs: Dict[str, bytes], dry_run: bool) -> int:

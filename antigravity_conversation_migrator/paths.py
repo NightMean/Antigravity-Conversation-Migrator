@@ -36,6 +36,10 @@ def get_gemini_dir() -> Path:
     """Returns ~/.gemini directory."""
     return Path.home() / ".gemini"
 
+def sqlite_readonly_uri(path: Path) -> str:
+    """Builds a read-only SQLite URI. Unescaped '#', '?' or '%' in a path would select another file."""
+    return f"file:{urllib.parse.quote(str(path))}?mode=ro"
+
 def uri_to_path(u: str) -> str:
     """Converts file:///f:/path to Windows path F:\\path or POSIX /path."""
     if u.startswith("file:///"):
@@ -275,7 +279,7 @@ class AntigravityPaths:
             ]
             self.ag2_appdata = candidates[0]
             for c in candidates:
-                if c.exists() and (c / "app_storage.json" or (c / "User").exists()):
+                if (c / "app_storage.json").exists() or (c / "User").exists():
                     self.ag2_appdata = c
                     break
 
