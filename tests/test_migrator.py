@@ -9,7 +9,7 @@ import base64
 from contextlib import closing
 from pathlib import Path
 from antigravity_conversation_migrator.paths import AntigravityPaths, canonicalize_workspace_uri
-from antigravity_conversation_migrator.migrator import Migrator
+from antigravity_conversation_migrator.migrator import Migrator, default_project_id
 from antigravity_conversation_migrator.proto import encode_field, get_cascade_metadata_project_id
 
 INDEX_KEY = "antigravityUnifiedStateSync.trajectorySummaries"
@@ -394,6 +394,14 @@ class TestMigrator(unittest.TestCase):
                 "INSERT INTO conversation_summaries (conversation_id, workspace_uris) VALUES ('space', ?)",
                 (json.dumps(["file:///q%3A/Work/My%20App"]),)
             )
+            # Early 0.7.0 builds assigned this project but wrote no config for it.
+            root = (self.tmp_path / "My-Projects").resolve()
+            root.mkdir()
+            root_id = default_project_id(canonicalize_workspace_uri(root.as_uri()))
+            conn.execute(
+                "INSERT INTO conversation_summaries (conversation_id, workspace_uris, project_id) VALUES ('root', ?, ?)",
+                (json.dumps([root.as_uri()]), root_id)
+            )
             conn.commit()
         migrator = Migrator(paths=self.paths)
         res = migrator.migrate_ide_to_2(dry_run=False)
@@ -403,6 +411,7 @@ class TestMigrator(unittest.TestCase):
         with_space = self.paths.config_projects_dir / "796a7359-df66-5549-8a7c-b4c9b182091c.json"
         self.assertEqual(json.loads(with_space.read_text(encoding="utf-8"))["name"], "My App")
         with_space.unlink()
+        (self.paths.config_projects_dir / f"{root_id}.json").unlink()
 
         # Check config JSON was generated
         json_files = list(self.paths.config_projects_dir.glob("*.json"))

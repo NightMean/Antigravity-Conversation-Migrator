@@ -137,9 +137,15 @@ def recent_entry_key(entry: Any) -> str:
 def folder_name(uri: str) -> str:
     return urllib.parse.unquote(uri.rstrip("/").split("/")[-1])
 
+def default_project_id(uri: str) -> str:
+    """The project ID that this tool gives to a folder that has none."""
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, urllib.parse.unquote(uri)))
+
+
 def is_projects_root(uri: str) -> bool:
     """True for a folder that holds projects, such as My-Projects."""
     return folder_name(uri).lower().endswith("projects")
+
 
 def is_missing_on_present_drive(uri: str) -> bool:
     """True when a folder does not exist although its drive or share is available."""
@@ -552,7 +558,7 @@ class Migrator:
                 pid = assigned_pids[cid]
                 ws = canonicalize_workspace_uri(uris[0])
                 # A chat in a folder of projects can belong to one of the projects inside it.
-                if is_projects_root(ws) and pid not in configured_pids:
+                if is_projects_root(ws) and pid not in configured_pids and pid != default_project_id(ws):
                     continue
                 if pid not in claimed_pids and ws not in ws_to_pid:
                     ws_to_pid[ws] = pid
@@ -562,7 +568,7 @@ class Migrator:
         newly_promoted = {}
         for cid, ws in detected_ws_map.items():
             if ws and ws not in ws_to_pid:
-                assigned_pid = str(uuid.uuid5(uuid.NAMESPACE_URL, urllib.parse.unquote(ws)))
+                assigned_pid = default_project_id(ws)
                 ws_to_pid[ws] = assigned_pid
                 claimed_pids.add(assigned_pid)
                 newly_promoted[ws] = assigned_pid
