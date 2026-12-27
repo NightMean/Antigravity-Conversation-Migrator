@@ -37,120 +37,94 @@ def get_gemini_dir() -> Path:
     """Returns ~/.gemini directory."""
     return Path.home() / ".gemini"
 
-def uri_to_path(u: str) -> str:
-    """Converts file:///f:/path to Windows path F:\\path or POSIX /path."""
-    if u.startswith("file:///"):
-        p = u[8:]
-        if len(p) >= 2 and p[1] == ':':
-            return p.replace("/", "\\")
-        return "/" + p
-    return ""
-
-def canonicalize_workspace_uri(u: str, base_projects_dir: Optional[Path] = None) -> str:
+def _workspace_fs_path(u: str) -> str:
     """
-    Normalizes and canonicalizes a workspace URI to match actual directory casing
-    and naming on disk. Handles:
-    - URL decoding (%3A -> :, %20 -> space)
-    - Slash standardization and drive-letter casing
-    - Drive remapping if path moved across drives (e.g. J: -> F:)
-    - Resolving folder name variations (hyphens vs underscores, missing Projects prefix)
-      against actual directories on disk.
+    Returns the absolute path of a file URI or plain path with forward slashes: "c:/dir",
+    "/dir" or "//server/share". Returns "" for relative paths and other URI schemes.
     """
-    if not u:
-        return ""
-    import re
-    u = urllib.parse.unquote(u).replace("\\", "/")
-    u = re.sub(r"/+\.?$", "", u)
-    
-    parsed = urllib.parse.urlparse(u)
-    path_part = parsed.path
-    if path_part.startswith("/") and len(path_part) > 2 and path_part[2] == ":":
-        raw_fs_path = path_part[1:]
-    else:
-        raw_fs_path = path_part
-
-    # Direct existence check
-    p = Path(raw_fs_path) if raw_fs_path else None
-    if p:
-        try:
-            p = p.resolve()
-            raw_fs_path = p.as_posix()
-        except Exception:
-            pass
-
-    if p and p.exists() and p.is_dir():
-        drive = raw_fs_path[0].lower()
-        if p.name.lower() == "google_antigravity_projects":
-            return f"file:///{drive}:{p.parent.as_posix()[2:]}/{p.name}"
-        try:
-            parent = p.parent
-            if parent.name.lower() == "google_antigravity_projects":
-                for child in parent.iterdir():
-                    if child.name.lower() == p.name.lower():
-                        return f"file:///{drive}:{parent.as_posix()[2:]}/{child.name}"
-        except Exception:
-            pass
-        rest = raw_fs_path[2:].replace("\\", "/").rstrip("/")
-        return f"file:///{drive}:{rest}"
-
-    # Drive letter re-mapping attempt
-    if raw_fs_path and len(raw_fs_path) >= 2 and raw_fs_path[1] == ':':
-        for cand_drive in ["f", "c", "d", "e", "g", "h", "i", "j"]:
-            alt_path = Path(cand_drive + raw_fs_path[1:])
-            if alt_path.exists() and alt_path.is_dir():
-                return f"file:///{cand_drive}:{alt_path.as_posix()[2:]}"
-
-    # Search against Google_Antigravity_Projects on candidate drives
-    m = re.search(r"Google_Antigravity_Projects/([^/]+)", u, re.IGNORECASE)
+    m = re.match(r"file:(?://([^/\\]*))?(.*)", u, re.IGNORECASE | re.DOTALL)
     if m:
-        target_name = m.group(1).rstrip("/")
-        cand_bases = []
-        if base_projects_dir and base_projects_dir.exists():
-            cand_bases.append(base_projects_dir)
-        for d in ["f", "c", "d", "e", "j"]:
-            p1 = Path(f"{d}:/Projects/Google_Antigravity_Projects")
-            p2 = Path(f"{d}:/Google_Antigravity_Projects")
-            if p1.exists() and p1 not in cand_bases:
-                cand_bases.append(p1)
-            if p2.exists() and p2 not in cand_bases:
-                cand_bases.append(p2)
+        # Older entries are not percent-encoded, so "#" and "?" belong to the path.
+        host, path = m.group(1) or "", urllib.parse.unquote(m.group(2)).replace("\\", "/")
+        host = urllib.parse.unquote(host)
+        if re.fullmatch(r"[a-zA-Z]:", host):
+            path = host + path
+        elif host and host.lower() != "localhost":
+            path = f"//{host}{path}"
+        elif re.match(r"/[a-zA-Z]:(/|$)", path):
+            path = path[1:]
+    else:
+        path = u.replace("\\", "/")
 
-        target_norm = re.sub(r"[^a-z0-9]+", "", target_name.lower())
-        for b in cand_bases:
+    if re.match(r"[a-zA-Z]:(/|$)", path):
+        path = path[0].lower() + path[1:]
+    elif not path.startswith("/"):
+        return ""
+    stripped = re.sub(r"/+\.?$", "", path)
+    return stripped + "/" if len(stripped) in (0, 2) and not stripped.startswith("/") else stripped
+
+def _fs_path_to_uri(path: str) -> str:
+    drive, rest = (path[:2], path[2:]) if path[1:2] == ":" else ("", path)
+    prefix = "file:" if path.startswith("//") else "file://"
+    return prefix + ("/" + drive if drive else "") + urllib.parse.quote(rest)
+
+def uri_to_path(u: str) -> str:
+    """Converts a file URI to a Windows path (F:\\path, \\\\server\\share) or a POSIX path. Returns "" for other URIs."""
+    path = _workspace_fs_path(u)
+    return path.replace("/", "\\") if path[1:2] == ":" or path.startswith("//") else path
+
+def _find_folder_variant(path: Path) -> Optional[Path]:
+    """Finds the only sibling whose name differs just in punctuation, such as My-App for My_App."""
+    def key(name: str) -> str:
+        return re.sub(r"[\W_]+", "", name.lower())
+
+    wanted = key(path.name)
+    if not wanted:
+        return None
+    try:
+        found = [c for c in path.parent.iterdir() if key(c.name) == wanted and c.is_dir()]
+    except OSError:
+        return None
+    return found[0] if len(found) == 1 else None
+
+def canonicalize_workspace_uri(u: str) -> str:
+    """
+    Normalizes a workspace URI to a percent-encoded form with a lowercase drive letter, so that
+    each folder has one URI. When the folder is not on disk, looks for it:
+    - at the same path on another drive (e.g. moved from J: to F:)
+    - under the same parent with other punctuation (hyphens vs underscores)
+    Returns URIs of other schemes and relative paths unchanged.
+    """
+    fs_path = _workspace_fs_path(u) if u else ""
+    if not fs_path:
+        return u
+
+    has_drive = fs_path[1:2] == ":"
+    if (has_drive or fs_path.startswith("//")) and os.name != "nt":
+        return _fs_path_to_uri(fs_path)
+
+    candidates = [Path(fs_path)]
+    if has_drive and len(fs_path) > 3:
+        candidates += [Path(d + fs_path[1:]) for d in "cdefghij" if d != fs_path[0]]
+    for find in (lambda p: p if p.is_dir() else None, _find_folder_variant):
+        for candidate in candidates:
             try:
-                for child in b.iterdir():
-                    if not child.is_dir() or child.name.startswith("."):
-                        continue
-                    if child.name.lower() == target_name.lower():
-                        drive = b.as_posix()[0].lower()
-                        return f"file:///{drive}:{b.as_posix()[2:]}/{child.name}"
-                    child_norm = re.sub(r"[^a-z0-9]+", "", child.name.lower())
-                    if child_norm == target_norm:
-                        drive = b.as_posix()[0].lower()
-                        return f"file:///{drive}:{b.as_posix()[2:]}/{child.name}"
-                if "slido" in target_norm:
-                    cand = b / "Slido-Upvoter"
-                    if cand.exists():
-                        drive = b.as_posix()[0].lower()
-                        return f"file:///{drive}:{b.as_posix()[2:]}/Slido-Upvoter"
-                if "bazos" in target_norm:
-                    cand = b / "Bazos-Alert-bot"
-                    if cand.exists():
-                        drive = b.as_posix()[0].lower()
-                        return f"file:///{drive}:{b.as_posix()[2:]}/Bazos-Alert-bot"
-                if "gphoto" in target_norm or "ios" in target_norm:
-                    cand = b / "iOS-GPhotos-Reverse-Engineering"
-                    if cand.exists():
-                        drive = b.as_posix()[0].lower()
-                        return f"file:///{drive}:{b.as_posix()[2:]}/iOS-GPhotos-Reverse-Engineering"
-            except Exception:
-                pass
+                folder = find(candidate)
+                if folder and os.name == "nt":
+                    # resolve() gives the real letter case. It also turns a mapped network
+                    # drive into its server path, but the application uses the drive.
+                    real = folder.resolve()
+                    folder = real if real.drive.lower() == folder.drive.lower() else folder
+            except OSError:
+                continue
+            if folder:
+                return _fs_path_to_uri(_workspace_fs_path(folder.as_posix()))
 
-    return u.rstrip("/")
+    return _fs_path_to_uri(fs_path)
 
 def normalize_workspace_uri(u: str) -> str:
     """Normalizes a workspace URI using canonicalize_workspace_uri, lowercased."""
-    return canonicalize_workspace_uri(u).lower()
+    return urllib.parse.unquote(canonicalize_workspace_uri(u)).lower()
 
 def list_process_names() -> List[str]:
     """Returns the executable name (macOS: full path) of every running process. Raises when the list is not available."""
