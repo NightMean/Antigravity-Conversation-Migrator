@@ -19,6 +19,7 @@ import base64
 import uuid
 import urllib.parse
 from collections import defaultdict
+from contextlib import closing
 from pathlib import Path
 from typing import Dict, List, Tuple, Any, Optional
 
@@ -56,6 +57,14 @@ def copy_directory_files(src_dir: Path, dst_dir: Path, is_dir: bool = False, dry
 class Migrator:
     def __init__(self, paths: Optional[AntigravityPaths] = None):
         self.paths = paths or AntigravityPaths()
+        # Problems met during a run. Errors mean the migration is incomplete.
+        self.errors: List[str] = []
+        self.warnings: List[str] = []
+
+    @staticmethod
+    def _note(target: List[str], message: str) -> None:
+        if message not in target:
+            target.append(message)
 
     def get_status_report(self) -> Dict[str, Any]:
         """Inspects and returns conversation and project counts across both environments."""
@@ -68,36 +77,37 @@ class Migrator:
             "ag2_indexed_convs": 0,
             "ag2_projects_count": 0,
             "ag2_unassigned_convs": 0,
+            "errors": [],
         }
 
         # IDE index check
         if self.paths.ide_vscdb.exists():
             try:
-                conn = sqlite3.connect(f"file:{self.paths.ide_vscdb}?mode=ro", uri=True)
-                cur = conn.cursor()
-                row = cur.execute("SELECT value FROM ItemTable WHERE key = 'antigravityUnifiedStateSync.trajectorySummaries'").fetchone()
+                with closing(sqlite3.connect(f"file:{self.paths.ide_vscdb}?mode=ro", uri=True)) as conn:
+                    row = conn.execute("SELECT value FROM ItemTable WHERE key = 'antigravityUnifiedStateSync.trajectorySummaries'").fetchone()
                 if row and row[0]:
                     raw = base64.b64decode(row[0])
                     fields = decode_proto_fields(raw)
                     report["ide_indexed_convs"] = len(fields)
-                conn.close()
-            except Exception:
-                pass
+            except Exception as e:
+                report["ide_indexed_convs"] = None
+                report["errors"].append(f"Could not read {self.paths.ide_vscdb}: {e}")
 
         # 2.0 DB check
         if self.paths.ag2_conv_db.exists():
             try:
-                conn = sqlite3.connect(f"file:{self.paths.ag2_conv_db}?mode=ro", uri=True)
-                cur = conn.cursor()
-                cur.execute("SELECT count(*) FROM conversation_summaries")
-                report["ag2_indexed_convs"] = cur.fetchone()[0]
-                cur.execute("SELECT count(DISTINCT project_id) FROM conversation_summaries WHERE project_id != '' AND project_id != 'outside-of-project'")
-                report["ag2_projects_count"] = cur.fetchone()[0]
-                cur.execute("SELECT count(*) FROM conversation_summaries WHERE project_id = '' OR project_id IS NULL OR project_id = 'outside-of-project'")
-                report["ag2_unassigned_convs"] = cur.fetchone()[0]
-                conn.close()
-            except Exception:
-                pass
+                with closing(sqlite3.connect(f"file:{self.paths.ag2_conv_db}?mode=ro", uri=True)) as conn:
+                    cur = conn.cursor()
+                    cur.execute("SELECT count(*) FROM conversation_summaries")
+                    report["ag2_indexed_convs"] = cur.fetchone()[0]
+                    cur.execute("SELECT count(DISTINCT project_id) FROM conversation_summaries WHERE project_id != '' AND project_id != 'outside-of-project'")
+                    report["ag2_projects_count"] = cur.fetchone()[0]
+                    cur.execute("SELECT count(*) FROM conversation_summaries WHERE project_id = '' OR project_id IS NULL OR project_id = 'outside-of-project'")
+                    report["ag2_unassigned_convs"] = cur.fetchone()[0]
+            except Exception as e:
+                for key in ("ag2_indexed_convs", "ag2_projects_count", "ag2_unassigned_convs"):
+                    report[key] = None
+                report["errors"].append(f"Could not read {self.paths.ag2_conv_db}: {e}")
 
         return report
 
@@ -131,6 +141,9 @@ class Migrator:
         if self.paths.ide_vscdb.exists() and self.paths.ag2_vscdb.exists():
             self._merge_vscdb_ide_to_2(dry_run=dry_run)
 
+        if not self.paths.ag2_conv_db.exists():
+            self._note(self.warnings, "conversation_summaries.db was not found. Start Antigravity 2.0 once, then run the migration again to assign projects.")
+
         # 3. Synchronize conversation_summaries.db & Project Entities (if not chats_only)
         if not chats_only and self.paths.ag2_conv_db.exists():
             project_stats = self._promote_projects_in_ag2(dry_run=dry_run)
@@ -144,16 +157,18 @@ class Migrator:
                     raw_ord = st_data.get("projectsOrder", "[]")
                     order = json.loads(raw_ord) if isinstance(raw_ord, str) else raw_ord
                     results["total_sidebar_projects"] = len(order)
-            except Exception:
-                pass
+            except Exception as e:
+                self._note(self.warnings, f"Could not read {self.paths.ag2_app_storage.name}: {e}")
 
         return results
 
     def _merge_vscdb_ide_to_2(self, dry_run: bool = False):
         """Merges trajectorySummaries, sidebarWorkspaces, and recentlyOpenedPathsList into 2.0 state.vscdb."""
-        conn_ide = sqlite3.connect(f"file:{self.paths.ide_vscdb}?mode=ro", uri=True)
-        conn_ag2 = sqlite3.connect(self.paths.ag2_vscdb if not dry_run else f"file:{self.paths.ag2_vscdb}?mode=ro", uri=dry_run)
+        with closing(sqlite3.connect(f"file:{self.paths.ide_vscdb}?mode=ro", uri=True)) as conn_ide, \
+                closing(sqlite3.connect(self.paths.ag2_vscdb if not dry_run else f"file:{self.paths.ag2_vscdb}?mode=ro", uri=dry_run)) as conn_ag2:
+            self._merge_vscdb(conn_ide, conn_ag2, dry_run)
 
+    def _merge_vscdb(self, conn_ide: sqlite3.Connection, conn_ag2: sqlite3.Connection, dry_run: bool):
         # A. history.recentlyOpenedPathsList (JSON merge)
         row_ide_rec = conn_ide.execute("SELECT value FROM ItemTable WHERE key = 'history.recentlyOpenedPathsList'").fetchone()
         row_ag2_rec = conn_ag2.execute("SELECT value FROM ItemTable WHERE key = 'history.recentlyOpenedPathsList'").fetchone()
@@ -198,8 +213,6 @@ class Migrator:
             merged_ws_bytes.extend(encode_field(1, 2, val))
         new_ws_b64 = base64.b64encode(merged_ws_bytes).decode('utf-8')
 
-        conn_ide.close()
-
         if not dry_run:
             conn_ag2.execute(
                 "INSERT OR REPLACE INTO ItemTable (key, value) VALUES ('history.recentlyOpenedPathsList', ?)",
@@ -214,8 +227,6 @@ class Migrator:
                 "DELETE FROM ItemTable WHERE key = 'antigravityUnifiedStateSync.trajectorySummaries'"
             )
             conn_ag2.commit()
-
-        conn_ag2.close()
 
     @staticmethod
     def _score_project_match(candidate_name: str, text: str) -> int:
@@ -367,8 +378,12 @@ class Migrator:
         Discovers established 2.0 projects, canonicalizes workspaces, generates deterministic
         UUIDs for unassigned workspaces, stamps Field 18 into conversation blobs, and updates projectsOrder.
         """
-        conn = sqlite3.connect(self.paths.ag2_conv_db if not dry_run else f"file:{self.paths.ag2_conv_db}?mode=ro", uri=dry_run)
+        with closing(sqlite3.connect(self.paths.ag2_conv_db if not dry_run else f"file:{self.paths.ag2_conv_db}?mode=ro", uri=dry_run)) as conn:
+            return self._promote_projects(conn, dry_run)
+
+    def _promote_projects(self, conn: sqlite3.Connection, dry_run: bool) -> Dict[str, int]:
         cur = conn.cursor()
+        has_fts = bool(cur.execute("SELECT 1 FROM sqlite_master WHERE name = 'conversations_fts'").fetchone())
 
         cur.execute("SELECT conversation_id, title, preview, workspace_uris, project_id, raw_summary FROM conversation_summaries")
         all_convs = cur.fetchall()
@@ -481,19 +496,24 @@ class Migrator:
                         }
                         with open(pfile, "w", encoding="utf-8") as pf:
                             json.dump(proj_data, pf, indent=2)
-            except Exception:
-                pass
+            except Exception as e:
+                self._note(self.errors, f"Could not create project configs in {self.paths.config_projects_dir}: {e}")
 
         # 3. Read existing projectsOrder
         current_order = []
+        order_readable = False
         if self.paths.ag2_app_storage.exists():
             try:
                 with open(self.paths.ag2_app_storage, "r", encoding="utf-8") as f:
                     st_data = json.load(f)
-                    raw_ord = st_data.get("projectsOrder", "[]")
-                    current_order = json.loads(raw_ord) if isinstance(raw_ord, str) else raw_ord
-            except Exception:
-                pass
+                raw_ord = st_data.get("projectsOrder") or "[]"
+                order = json.loads(raw_ord) if isinstance(raw_ord, str) else raw_ord
+                if not isinstance(order, list):
+                    raise ValueError(f"projectsOrder is {type(order).__name__}, expected a list")
+                current_order = order
+                order_readable = True
+            except Exception as e:
+                self._note(self.errors, f"Sidebar order not updated, {self.paths.ag2_app_storage.name} is not readable: {e}")
 
         updated_order = list(current_order)
         # Ensure all active project IDs exist in projectsOrder
@@ -556,29 +576,29 @@ class Migrator:
                         "UPDATE conversation_summaries SET project_id = ?, workspace_uris = ?, title = ?, raw_summary = ? WHERE conversation_id = ?",
                         (new_pid, new_ws_json, new_title, new_raw, cid)
                     )
-                    try:
-                        cur.execute(
-                            "UPDATE conversations_fts SET project = ?, workspace = ?, title = ? WHERE conversation_id = ?",
-                            (new_pid, canonical_ws, new_title, cid)
-                        )
-                    except Exception:
-                        pass
+                    if has_fts:
+                        try:
+                            cur.execute(
+                                "UPDATE conversations_fts SET project = ?, workspace = ?, title = ? WHERE conversation_id = ?",
+                                (new_pid, canonical_ws, new_title, cid)
+                            )
+                        except sqlite3.Error as e:
+                            self._note(self.errors, f"Search index not updated: {e}")
 
                     # Update individual conversation file trajectory_metadata_blob
                     c_file = self.paths.ag2_conversations / f"{cid}.db"
                     if c_file.exists() and new_pid and new_pid != "outside-of-project":
                         try:
-                            cdb = sqlite3.connect(c_file)
-                            ccur = cdb.cursor()
-                            ccur.execute("SELECT data FROM trajectory_metadata_blob WHERE id = 'main'")
-                            row_blob = ccur.fetchone()
-                            if row_blob and row_blob[0]:
-                                updated_blob = add_or_replace_field(row_blob[0], 18, 2, new_pid)
-                                ccur.execute("UPDATE trajectory_metadata_blob SET data = ? WHERE id = 'main'", (updated_blob,))
-                                cdb.commit()
-                            cdb.close()
-                        except Exception:
-                            pass
+                            with closing(sqlite3.connect(c_file)) as cdb:
+                                ccur = cdb.cursor()
+                                ccur.execute("SELECT data FROM trajectory_metadata_blob WHERE id = 'main'")
+                                row_blob = ccur.fetchone()
+                                if row_blob and row_blob[0]:
+                                    updated_blob = add_or_replace_field(row_blob[0], 18, 2, new_pid)
+                                    ccur.execute("UPDATE trajectory_metadata_blob SET data = ? WHERE id = 'main'", (updated_blob,))
+                                    cdb.commit()
+                        except Exception as e:
+                            self._note(self.errors, f"Could not update project in {c_file.name}: {e}")
             elif raw:
                 # Keep in memory for full agyhub_pb synchronization
                 updated_summaries_proto[cid] = (pid, title, raw)
@@ -601,23 +621,19 @@ class Migrator:
 
                     with open(self.paths.ag2_agyhub_pb, "wb") as f:
                         f.write(new_pb)
-                except Exception:
-                    pass
-
-            conn.close()
+                except Exception as e:
+                    self._note(self.errors, f"Could not update {self.paths.ag2_agyhub_pb.name}: {e}")
 
             # Update app_storage.json projectsOrder
-            if self.paths.ag2_app_storage.exists():
+            if order_readable:
                 try:
                     with open(self.paths.ag2_app_storage, "r", encoding="utf-8") as f:
                         st_data = json.load(f)
                     st_data["projectsOrder"] = json.dumps(updated_order)
                     with open(self.paths.ag2_app_storage, "w", encoding="utf-8") as f:
                         json.dump(st_data, f, indent=2)
-                except Exception:
-                    pass
-        else:
-            conn.close()
+                except Exception as e:
+                    self._note(self.errors, f"Could not update {self.paths.ag2_app_storage.name}: {e}")
 
         return {
             "new_projects": len(newly_promoted),
@@ -649,6 +665,9 @@ class Migrator:
         )
 
         # 2. Synchronize 2.0 state into IDE state.vscdb
+        for required in (self.paths.ag2_conv_db, self.paths.ide_vscdb):
+            if not required.exists():
+                self._note(self.warnings, f"{required.name} was not found. Chat files were copied, but the IDE index was not updated.")
         if self.paths.ag2_conv_db.exists() and self.paths.ide_vscdb.exists():
             indexed = self._sync_ag2_db_into_ide_vscdb(dry_run=dry_run)
             results["indexed_in_ide"] = indexed
@@ -657,13 +676,13 @@ class Migrator:
 
     def _sync_ag2_db_into_ide_vscdb(self, dry_run: bool = False) -> int:
         """Reads conversations from 2.0 database and merges them into IDE state.vscdb."""
-        conn_ag2 = sqlite3.connect(f"file:{self.paths.ag2_conv_db}?mode=ro", uri=True)
-        cur_ag2 = conn_ag2.cursor()
-        cur_ag2.execute("SELECT conversation_id, raw_summary FROM conversation_summaries WHERE raw_summary IS NOT NULL")
-        ag2_convs = dict(cur_ag2.fetchall())
-        conn_ag2.close()
+        with closing(sqlite3.connect(f"file:{self.paths.ag2_conv_db}?mode=ro", uri=True)) as conn_ag2:
+            ag2_convs = dict(conn_ag2.execute("SELECT conversation_id, raw_summary FROM conversation_summaries WHERE raw_summary IS NOT NULL"))
 
-        conn_ide = sqlite3.connect(self.paths.ide_vscdb if not dry_run else f"file:{self.paths.ide_vscdb}?mode=ro", uri=dry_run)
+        with closing(sqlite3.connect(self.paths.ide_vscdb if not dry_run else f"file:{self.paths.ide_vscdb}?mode=ro", uri=dry_run)) as conn_ide:
+            return self._merge_ide_index(conn_ide, ag2_convs, dry_run)
+
+    def _merge_ide_index(self, conn_ide: sqlite3.Connection, ag2_convs: Dict[str, bytes], dry_run: bool) -> int:
         row = conn_ide.execute("SELECT value FROM ItemTable WHERE key = 'antigravityUnifiedStateSync.trajectorySummaries'").fetchone()
 
         ide_entries = {}
@@ -704,5 +723,4 @@ class Migrator:
             )
             conn_ide.commit()
 
-        conn_ide.close()
         return new_count

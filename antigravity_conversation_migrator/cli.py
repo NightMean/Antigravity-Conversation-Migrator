@@ -54,9 +54,23 @@ def run_migration_flow(paths: AntigravityPaths, direction: str, dry_run: bool, f
     else:
         print("      Process check bypassed.")
 
+    summary = paths.get_detection_summary()
+    sources = {"ide-to-2": ["ide"], "2-to-ide": ["ag2"], "both": ["ide", "ag2"]}[direction]
+    missing = [s for s in sources if not summary[s]["detected"]]
+    if missing:
+        for s in missing:
+            name = "Antigravity IDE (1.x)" if s == "ide" else "Antigravity 2.0"
+            print(f"[-] ERROR: No {name} data found. Looked in {summary[s]['appdata']} and {paths.gemini}.")
+        print("    Check --ide-path, --ag2-path and --gemini-dir. Nothing was changed.")
+        return False
+
     # 2. Database & State Backup
     print("\n[2/4] Safety Backups:")
-    backed_up = paths.create_backups(dry_run=dry_run)
+    try:
+        backed_up = paths.create_backups(dry_run=dry_run)
+    except Exception as e:
+        print(f"[-] ERROR: Backup failed, nothing was migrated: {e}")
+        return False
     for b in backed_up:
         prefix = "[DRY RUN] Would backup:" if dry_run else "Backed up:"
         print(f"      {prefix} {b.name}")
@@ -64,30 +78,22 @@ def run_migration_flow(paths: AntigravityPaths, direction: str, dry_run: bool, f
     # 3. Perform Migration
     print("\n[3/4] Migrating conversations and projects...")
     migrator = Migrator(paths=paths)
-
-    if direction in ("ide-to-2", "both"):
-        res = migrator.migrate_ide_to_2(dry_run=dry_run, chats_only=chats_only)
-        print("\n  --> IDE -> 2.0 Results:")
-        print(f"      New raw conversation files copied: {res['copied_conv_files']}")
-        print(f"      Brain session transcripts copied:  {res['copied_brain_dirs']}")
-        print(f"      WorkspaceStorage caches copied:    {res['copied_workspace_storage']}")
-        if not chats_only:
-            print(f"      New 2.0 projects promoted:         {res['new_projects_promoted']}")
-            print(f"      Conversations assigned to projects:{res['conversations_assigned']}")
-            print(f"      Total sidebar projects in 2.0:     {res['total_sidebar_projects']}")
-        else:
-            print("      Project entity promotion:          Skipped (--chats-only)")
-
-    if direction in ("2-to-ide", "both"):
-        res = migrator.migrate_2_to_ide(dry_run=dry_run, chats_only=chats_only)
-        print("\n  --> 2.0 -> IDE Results:")
-        print(f"      New raw conversation files copied: {res['copied_conv_files']}")
-        print(f"      Brain session transcripts copied:  {res['copied_brain_dirs']}")
-        print(f"      WorkspaceStorage caches copied:    {res['copied_workspace_storage']}")
-        print(f"      New conversations indexed in IDE:  {res['indexed_in_ide']}")
+    try:
+        run_directions(migrator, direction, dry_run, chats_only)
+    except KeyboardInterrupt:
+        migrator.errors.append("Interrupted. Run the migration again to complete it.")
+    except Exception as e:
+        migrator.errors.append(f"Migration stopped early: {type(e).__name__}: {e}")
 
     # 4. Completion
     print("\n[4/4] Summary:")
+    for w in migrator.warnings:
+        print(f"[!] WARNING: {w}")
+    if migrator.errors:
+        for err in migrator.errors:
+            print(f"[-] ERROR: {err}")
+        print("[-] DRY RUN FOUND PROBLEMS." if dry_run else "[-] MIGRATION IS INCOMPLETE. See the errors above.")
+        return False
     if dry_run:
         print("[+] DRY RUN COMPLETED: All operations simulated without errors.")
         print(f"    Ready to apply live: run with --direction {direction}")
@@ -131,6 +137,28 @@ def run_migration_flow(paths: AntigravityPaths, direction: str, dry_run: bool, f
 
     return True
 
+def run_directions(migrator: Migrator, direction: str, dry_run: bool, chats_only: bool):
+    if direction in ("ide-to-2", "both"):
+        res = migrator.migrate_ide_to_2(dry_run=dry_run, chats_only=chats_only)
+        print("\n  --> IDE -> 2.0 Results:")
+        print(f"      New raw conversation files copied: {res['copied_conv_files']}")
+        print(f"      Brain session transcripts copied:  {res['copied_brain_dirs']}")
+        print(f"      WorkspaceStorage caches copied:    {res['copied_workspace_storage']}")
+        if not chats_only:
+            print(f"      New 2.0 projects promoted:         {res['new_projects_promoted']}")
+            print(f"      Conversations assigned to projects:{res['conversations_assigned']}")
+            print(f"      Total sidebar projects in 2.0:     {res['total_sidebar_projects']}")
+        else:
+            print("      Project entity promotion:          Skipped (--chats-only)")
+
+    if direction in ("2-to-ide", "both"):
+        res = migrator.migrate_2_to_ide(dry_run=dry_run, chats_only=chats_only)
+        print("\n  --> 2.0 -> IDE Results:")
+        print(f"      New raw conversation files copied: {res['copied_conv_files']}")
+        print(f"      Brain session transcripts copied:  {res['copied_brain_dirs']}")
+        print(f"      WorkspaceStorage caches copied:    {res['copied_workspace_storage']}")
+        print(f"      New conversations indexed in IDE:  {res['indexed_in_ide']}")
+
 def print_status_report(paths: AntigravityPaths):
     migrator = Migrator(paths=paths)
     report = migrator.get_status_report()
@@ -154,14 +182,18 @@ def print_status_report(paths: AntigravityPaths):
 
     print("\nConversation & Project Metrics:")
     rows = [
-        ["IDE Conversation Files (.db)", str(report["ide_conv_files"])],
-        ["IDE Indexed in state.vscdb", str(report["ide_indexed_convs"])],
-        ["2.0 Conversation Files (.db)", str(report["ag2_conv_files"])],
-        ["2.0 Total Indexed in SQLite", str(report["ag2_indexed_convs"])],
-        ["2.0 Active Project Entities", str(report["ag2_projects_count"])],
-        ["2.0 Unassigned / Loose Chats", str(report["ag2_unassigned_convs"])],
+        ["IDE Conversation Files (.db)", report["ide_conv_files"]],
+        ["IDE Indexed in state.vscdb", report["ide_indexed_convs"]],
+        ["2.0 Conversation Files (.db)", report["ag2_conv_files"]],
+        ["2.0 Total Indexed in SQLite", report["ag2_indexed_convs"]],
+        ["2.0 Active Project Entities", report["ag2_projects_count"]],
+        ["2.0 Unassigned / Loose Chats", report["ag2_unassigned_convs"]],
     ]
+    rows = [[label, "Unreadable" if value is None else str(value)] for label, value in rows]
     print(format_table(rows, ["Metric", "Value"]))
+    for err in report["errors"]:
+        print(f"[-] ERROR: {err}")
+    return not report["errors"]
 
 def run_interactive_menu():
     """Interactive text UI launched when user executes script without arguments."""
@@ -335,11 +367,11 @@ def main():
     )
 
     if args.status:
-        print_status_report(paths)
-        return
+        sys.exit(0 if print_status_report(paths) else 1)
 
     direction = args.direction or "ide-to-2"
-    run_migration_flow(paths, direction=direction, dry_run=args.dry_run, force=args.force, chats_only=args.chats_only)
+    result = run_migration_flow(paths, direction=direction, dry_run=args.dry_run, force=args.force, chats_only=args.chats_only)
+    sys.exit(0 if result else 1)
 
 if __name__ == "__main__":
     main()

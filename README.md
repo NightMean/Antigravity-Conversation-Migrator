@@ -163,6 +163,14 @@ options:
   -v, --version         Show version number and exit
 ```
 
+### Exit Codes
+
+| Code | Meaning |
+| :--- | :--- |
+| `0` | The command completed. Warnings do not change this code. |
+| `1` | Nothing was migrated (Antigravity is running, no source data, failed backup), or some changes failed. The output lists each error. `--status` also returns `1` when a database is not readable. |
+| `2` | The command-line arguments are not valid. |
+
 ## Safety & Backups
 
 Before writing any changes, the tool generates timestamped backups in the respective storage directories:
