@@ -43,7 +43,12 @@ def run_migration_flow(paths: AntigravityPaths, direction: str, dry_run: bool, f
     # 1. Process Guard
     print("\n[1/4] Checking running processes...")
     if not dry_run and not force:
-        running = check_active_processes()
+        try:
+            running = check_active_processes()
+        except (OSError, subprocess.SubprocessError) as e:
+            print(f"[-] ERROR: Could not list running processes: {e}")
+            print("    Close Antigravity and Antigravity Manager, then run again with --force.")
+            return False
         if running:
             print(f"[-] ERROR: Active processes detected: {', '.join(running)}")
             print("    Please completely close Antigravity and Antigravity Manager before migrating.")

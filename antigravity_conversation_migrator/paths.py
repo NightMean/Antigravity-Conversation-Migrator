@@ -6,7 +6,9 @@ Windows, WSL, macOS, and Linux. Supports auto-detection via Windows Registry,
 filesystem candidate scanning, active process paths, and explicit CLI overrides.
 """
 
+import csv
 import os
+import re
 import sys
 import shutil
 import time
@@ -149,30 +151,34 @@ def normalize_workspace_uri(u: str) -> str:
     """Normalizes a workspace URI using canonicalize_workspace_uri, lowercased."""
     return canonicalize_workspace_uri(u).lower()
 
-def is_process_running(proc_name: str) -> bool:
-    """Checks if a process name is currently running."""
-    try:
-        if os.name == "nt":
-            out = subprocess.check_output(
-                ["tasklist", "/FI", f"IMAGENAME eq {proc_name}"],
-                text=True,
-                stderr=subprocess.DEVNULL
-            )
-            return proc_name.lower() in out.lower()
-        else:
-            out = subprocess.check_output(
-                ["pgrep", "-f", proc_name],
-                text=True,
-                stderr=subprocess.DEVNULL
-            )
-            return len(out.strip()) > 0
-    except Exception:
-        return False
+def list_process_names() -> List[str]:
+    """Returns the executable name (macOS: full path) of every running process. Raises when the list is not available."""
+    if os.name == "nt":
+        cmd = ["tasklist", "/FO", "CSV", "/NH"]
+    else:
+        cmd = ["ps", "-A", "-o", "comm="]
+    out = subprocess.run(
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace", timeout=30, check=True
+    ).stdout
+    if os.name == "nt":
+        return [row[0] for row in csv.reader(out.splitlines()) if row]
+    return [line.strip() for line in out.splitlines() if line.strip()]
 
 def check_active_processes() -> List[str]:
-    """Returns list of running conflicting Antigravity processes."""
-    procs = ["Antigravity.exe", "antigravity-manager.exe", "Antigravity IDE.exe"]
-    return [p for p in procs if is_process_running(p)]
+    """Returns running conflicting Antigravity processes. Raises when processes cannot be listed."""
+    names = {"antigravity", "antigravity-manager", "antigravity manager", "antigravity ide", "antigravity-ide"}
+    # Linux truncates process names to 15 characters.
+    names |= {n[:15] for n in names}
+    found = []
+    for proc in list_process_names():
+        base = proc.rsplit("/", 1)[-1]
+        stem = base.lower()[:-4] if base.lower().endswith(".exe") else base.lower()
+        # The main binary inside a macOS bundle can have a generic name such as "Electron".
+        bundle = re.search(r"/(antigravity[^/]*)\.app/", proc, re.IGNORECASE)
+        label = bundle.group(1) if bundle else base
+        if (stem in names or bundle) and label not in found:
+            found.append(label)
+    return found
 
 def find_registry_install_paths() -> Dict[str, Path]:
     """Inspects Windows Registry for registered Antigravity installation directories."""

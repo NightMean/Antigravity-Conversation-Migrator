@@ -81,7 +81,7 @@ Antigravity 2.0 introduces an entirely redesigned storage architecture and proje
 - Features a purpose-built pure-Python Protobuf wire format decoder and encoder, eliminating the need for `protoc`, compiled proto stubs, or native extensions.
 
 ### Safe by Design
-- **Process Guard**: Automatically detects running instances of `Antigravity.exe`, `antigravity-manager.exe`, and `Antigravity IDE.exe` to prevent database overwrites on application shutdown.
+- **Process Guard**: Stops when Antigravity, Antigravity IDE, or Antigravity Manager is running, to prevent database overwrites on application shutdown. It also stops when it cannot list processes. Inside WSL it does not see Windows processes, so close Antigravity yourself.
 - **Automated Backups**: Creates timestamped snapshot backups of every database and JSON state file before performing any modifications.
 - **Safe Dry Run**: Supports full simulation via `--dry-run`, detailing all file copies, project creations, and database writes without modifying any files.
 - **Detached Launching**: Launches the external Antigravity process completely detached with `DEVNULL` streams to prevent console log inheritance.
