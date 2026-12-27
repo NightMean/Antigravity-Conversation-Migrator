@@ -105,7 +105,7 @@ def _get_descriptor_uri(descriptor: bytes) -> str:
             return val.decode("utf-8", errors="ignore")
     return ""
 
-def _same_uri_text(a: str, b: str) -> bool:
+def same_uri_text(a: str, b: str) -> bool:
     """True when two URIs differ only in percent-encoding or letter case."""
     return urllib.parse.unquote(a).lower() == urllib.parse.unquote(b).lower()
 
@@ -129,10 +129,10 @@ def set_cascade_metadata_project_id(
     """
     if project_id == "outside-of-project":
         workspace_uri = None
-    matches = is_workspace or (lambda uri: _same_uri_text(uri, workspace_uri))
+    matches = is_workspace or (lambda uri: same_uri_text(uri, workspace_uri))
 
     def updated_uri(stored: str) -> str:
-        if workspace_uri and not _same_uri_text(stored, workspace_uri) and matches(stored):
+        if workspace_uri and not same_uri_text(stored, workspace_uri) and matches(stored):
             return workspace_uri
         return stored
 

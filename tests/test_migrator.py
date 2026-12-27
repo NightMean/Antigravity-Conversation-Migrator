@@ -7,7 +7,7 @@ import json
 import base64
 from contextlib import closing
 from pathlib import Path
-from antigravity_conversation_migrator.paths import AntigravityPaths
+from antigravity_conversation_migrator.paths import AntigravityPaths, canonicalize_workspace_uri
 from antigravity_conversation_migrator.migrator import Migrator
 from antigravity_conversation_migrator.proto import encode_field, get_cascade_metadata_project_id
 
@@ -80,7 +80,7 @@ class TestMigrator(unittest.TestCase):
         dummy_raw = encode_field(1, 2, "Test Chat Title")
         conn.execute(
             "INSERT INTO conversation_summaries (conversation_id, title, preview, workspace_uris, project_id, raw_summary) VALUES (?, ?, ?, ?, ?, ?)",
-            ("conv-1234", "", "Test Preview", json.dumps(["file:///f:/Projects/Test-Project"]), "", dummy_raw)
+            ("conv-1234", "", "Test Preview", json.dumps(["file:///q:/Work/Test-Project"]), "", dummy_raw)
         )
         conn.commit()
         conn.close()
@@ -250,9 +250,9 @@ class TestMigrator(unittest.TestCase):
     def test_detect_workspace_multi_uri(self):
         migrator = Migrator(paths=self.paths)
         uris = [
-            "file:///f:/Projects/Google_Antigravity_Projects/iOS_GPhotos_Reverse_Engineering",
-            "file:///f:/Projects/Google_Antigravity_Projects/Ollite-LiteRT-LLM-Server",
-            "file:///d:/Downloads/ghidra_12.1.2_PUBLIC"
+            "file:///q:/Work/iOS_Photo_Tools",
+            "file:///q:/Work/Ollite-LiteRT-LLM-Server",
+            "file:///q:/Downloads/ghidra_12.1.2_PUBLIC"
         ]
         # Matching title should select the corresponding URI
         res_ollite = migrator._detect_conversation_workspace("c1", "Fixing GPU Sampling In OlliteRT", "", uris)
@@ -261,24 +261,68 @@ class TestMigrator(unittest.TestCase):
         res_ghidra = migrator._detect_conversation_workspace("c2", "Fixing Ghidra Setup Script", "", uris)
         self.assertIn("ghidra_12.1.2_PUBLIC", res_ghidra)
 
-    def test_detect_workspace_empty_uri_markdown_link(self):
-        migrator = Migrator(paths=self.paths)
-        title = "I will list the directory contents of [Chrome-Extensions-Migration-MV3](file:///f:/Projects/Google_Antigravity_Projects/Chrome-Extensions-Migration-MV3)"
-        res = migrator._detect_conversation_workspace("c3", title, "", [])
-        self.assertIn("Chrome-Extensions-Migration-MV3", res)
+    def test_detect_workspace_on_disk(self):
+        root = (self.tmp_path / "My-Projects").resolve()
+        for name in ("Photo-Viewer", "Web-Scraper"):
+            (root / name).mkdir(parents=True)
+        other = (self.tmp_path / "Other-App").resolve()
+        other.mkdir()
+        transcript = self.paths.ag2_brain / "by-transcript" / ".system_generated" / "logs" / "transcript.jsonl"
+        transcript.parent.mkdir(parents=True)
+        step = {"content": None, "tool_calls": [{"args": {"Cwd": str(root / "Web-Scraper" / "src")}}]}
+        transcript.write_text(json.dumps(step) + "\n", encoding="utf-8")
 
-    def test_detect_workspace_outside_of_project(self):
-        migrator = Migrator(paths=self.paths)
-        title = "Fixing Antigravity IDE Extensions in user configuration"
-        res = migrator._detect_conversation_workspace("c4", title, "", [])
-        self.assertEqual(res, "")
+        def link(path):
+            return f"I will list the contents of [folder]({path.as_uri()})"
 
-    def test_canonicalize_workspace_uri_trailing_dot(self):
-        from antigravity_conversation_migrator.paths import canonicalize_workspace_uri
-        u = "file:///f:/Projects/Google_Antigravity_Projects/."
-        res = canonicalize_workspace_uri(u)
-        self.assertFalse(res.endswith("/."))
-        self.assertFalse(res.endswith("/."))
+        for cid, title, uris, expected in (
+            ("link", link(root / "Photo-Viewer"), [], root / "Photo-Viewer"),
+            ("missing-link", link(root / "Deleted-App"), [], None),
+            ("no-hint", "Fixing extensions in the user configuration", [], None),
+            ("by-title", "Improve the photo viewer", [root.as_uri()], root / "Photo-Viewer"),
+            ("by-transcript", "Fix a bug", [root.as_uri()], root / "Web-Scraper"),
+            ("generic", "Fix a bug", [root.as_uri()], root),
+            ("truncated", "Improve the photo viewer", [(root / "P").as_uri()], root / "Photo-Viewer"),
+            ("existing", "Improve the photo viewer", [other.as_uri()], other),
+            ("missing", "Improve the photo viewer", [(root / "Deleted-App").as_uri()], root / "Deleted-App"),
+        ):
+            with self.subTest(cid=cid):
+                found = Migrator(paths=self.paths)._detect_conversation_workspace(cid, title, "", uris)
+                self.assertEqual(found, canonicalize_workspace_uri(expected.as_uri()) if expected else "")
+
+    def test_existing_assignments_and_folders_are_kept(self):
+        apps = [(self.tmp_path / name).resolve() for name in ("App-One", "App-Two")]
+        for app in apps:
+            app.mkdir()
+        one, two = (app.as_uri() for app in apps)
+        raw_two = encode_field(17, 2, encode_field(18, 2, "native-2"))
+        rows = [
+            ("no-folder", "", "native-1", encode_field(1, 2, "t")),
+            ("two-folders", json.dumps([one, two]), "native-1", encode_field(1, 2, "t")),
+            ("only-in-summary", json.dumps([two]), "", raw_two),
+            ("unassigned", json.dumps([one, two]), "outside-of-project", encode_field(1, 2, "t")),
+            ("null-folders", "null", None, None),
+        ]
+        with closing(sqlite3.connect(self.paths.ag2_conv_db)) as conn:
+            conn.execute("DELETE FROM conversation_summaries")
+            conn.executemany(
+                "INSERT INTO conversation_summaries (conversation_id, workspace_uris, project_id, raw_summary) VALUES (?, ?, ?, ?)", rows
+            )
+            conn.commit()
+
+        results = [Migrator(paths=self.paths).migrate_ide_to_2() for _ in range(2)]
+
+        with closing(sqlite3.connect(self.paths.ag2_conv_db)) as conn:
+            stored = {cid: (uris, pid) for cid, uris, pid in conn.execute(
+                "SELECT conversation_id, workspace_uris, project_id FROM conversation_summaries")}
+        for cid, uris, _, _ in rows:
+            self.assertEqual(stored[cid][0], uris)
+        self.assertEqual(stored["no-folder"][1], "native-1")
+        self.assertEqual(stored["two-folders"][1], "native-1")
+        self.assertEqual(stored["only-in-summary"][1], "native-2")
+        self.assertEqual(stored["null-folders"][1], "outside-of-project")
+        self.assertNotIn(stored["unassigned"][1], ("", "outside-of-project", "native-1", "native-2"))
+        self.assertEqual([r["conversations_assigned"] for r in results], [2, 0])
 
     def test_bogus_project_configs_pruned(self):
         # Create a bogus project JSON in config_projects_dir
@@ -313,7 +357,3 @@ class TestMigrator(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-
-
-
-

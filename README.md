@@ -72,6 +72,7 @@ All directions copy missing chats only. When you continue a chat in one applicat
 - Injects the `project_id` into Protobuf Field 18 of conversation summary blobs and updates `projectsOrder` in `app_storage.json`.
 - Validates candidate subprojects against physical directories on disk, preventing name truncation and pruning stale or ghost project entries.
 - Preserves workspace-free conversations strictly under "outside of project", ensuring general chat history remains intact.
+- Assigns only chats that have no project. A chat that already belongs to a project keeps it, and every chat keeps its list of folders.
 
 ### Intelligent Drive & Path Normalization
 - Automatically recognizes relocated projects across drive letters (for example, repositories moved from `J:\Projects\...` to `F:\Projects\...`).

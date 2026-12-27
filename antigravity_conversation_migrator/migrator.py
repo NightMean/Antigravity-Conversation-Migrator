@@ -12,6 +12,7 @@ Performs bidirectional conversation and project synchronization:
 import os
 import sys
 import re
+import itertools
 import json
 import sqlite3
 import time
@@ -30,9 +31,9 @@ from .proto import (
     add_or_replace_field,
     set_cascade_metadata_project_id,
     get_cascade_metadata_project_id,
-    get_cascade_metadata_conversation_id,
+    same_uri_text,
 )
-from .paths import AntigravityPaths, canonicalize_workspace_uri
+from .paths import AntigravityPaths, canonicalize_workspace_uri, uri_to_path
 from .files import PARTIAL_SUFFIX, SQLITE_SIDECARS, content_signature, copy_file, copy_folder, open_snapshot, sqlite_readonly_uri, write_atomic
 
 def copy_directory_files(
@@ -112,6 +113,20 @@ def recent_entry_key(entry: Any) -> str:
             return target
         entry = target or entry
     return json.dumps(entry, sort_keys=True)
+
+def folder_name(uri: str) -> str:
+    return urllib.parse.unquote(uri.rstrip("/").split("/")[-1])
+
+def is_projects_root(uri: str) -> bool:
+    """True for a folder that holds projects, such as C:/Projects."""
+    return folder_name(uri).lower().endswith("projects")
+
+def list_project_folders(base: Path) -> Dict[str, Path]:
+    """Maps the lowercase name of each visible subfolder to its path."""
+    try:
+        return {c.name.lower(): c for c in base.iterdir() if c.is_dir() and not c.name.startswith(".")}
+    except OSError:
+        return {}
 
 class Migrator:
     def __init__(self, paths: Optional[AntigravityPaths] = None):
@@ -217,7 +232,7 @@ class Migrator:
         if not chats_only and self.paths.ag2_conv_db.exists():
             project_stats = self._promote_projects_in_ag2(dry_run=dry_run)
             results["new_projects_promoted"] = project_stats["new_projects"]
-            results["conversations_assigned"] = project_stats["convs_updated"]
+            results["conversations_assigned"] = project_stats["convs_assigned"]
             results["total_sidebar_projects"] = project_stats["total_sidebar_projects"]
         elif chats_only and self.paths.ag2_app_storage.exists():
             try:
@@ -345,64 +360,42 @@ class Migrator:
 
     def _detect_conversation_workspace(self, cid: str, title: str, preview: str, uris: List[str]) -> str:
         """
-        Infers the canonical project workspace URI for a conversation:
+        Infers the canonical project workspace URI for a conversation without a project:
         - Multi-URI: Disambiguates by scoring candidate folder names against title/preview.
         - Single URI: If generic root, refines to specific subproject via title/links/transcript.
-        - Empty URI: Scans title markdown links, transcript active documents, and known project folders.
+        - Empty URI: Scans title and preview for markdown links to existing folders.
         """
         combined_text = f"{title} {preview}"
 
-        # Collect candidate child directories under Google_Antigravity_Projects
-        cand_bases = [Path(r"F:\Projects\Google_Antigravity_Projects"), Path(r"C:\Projects\Google_Antigravity_Projects")]
-        existing_subdirs = {}
-        for cb in cand_bases:
-            if cb.exists():
-                for child in cb.iterdir():
-                    if child.is_dir() and not child.name.startswith("."):
-                        existing_subdirs[child.name.lower()] = child
-
         # 1. Multi-URI: Disambiguate by matching against title/preview
         if len(uris) > 1:
-            best_uri = canonicalize_workspace_uri(uris[0])
-            best_score = -1
-            for u in uris:
-                canon = canonicalize_workspace_uri(u)
-                base = canon.split("/")[-1]
-                score = self._score_project_match(base, combined_text)
-                if score > best_score:
-                    best_score = score
-                    best_uri = canon
-            return best_uri
+            return max(
+                (canonicalize_workspace_uri(u) for u in uris),
+                key=lambda canon: self._score_project_match(folder_name(canon), combined_text)
+            )
 
-        # 2. Single URI: Check if it's already a specific subproject
-        if len(uris) == 1:
-            raw_u = re.sub(r"/+\.?$", "", uris[0])
-            canon = canonicalize_workspace_uri(raw_u)
-            slido_check = "slido" in re.sub(r"[^a-z0-9]+", "", combined_text.lower())
-            if slido_check and "slido" not in canon.lower():
-                return "file:///f:/Projects/Google_Antigravity_Projects/Slido-Upvoter"
-            clean = canon.rstrip("/").lower()
-            if not (clean.endswith("google_antigravity_projects") or clean.endswith("projects")):
-                sub_part = canon.rstrip("/").split("/")[-1].lower()
-                if sub_part in existing_subdirs:
-                    return canonicalize_workspace_uri(existing_subdirs[sub_part].as_uri())
-                elif "google_antigravity_projects" in clean:
-                    # Non-existent or truncated subfolder (e.g. /r, /n, /iO, /.), fall through to re-detection
-                    pass
-                else:
-                    return canon
+        # 2. Single URI: Keep it, unless it is a folder of projects or a truncated name (e.g. /r, /iO)
+        own_uri = ""
+        subdirs: Dict[str, Path] = {}
+        if uris:
+            own_uri = canonicalize_workspace_uri(uris[0])
+            own_path = uri_to_path(own_uri)
+            if own_path and is_projects_root(own_uri):
+                subdirs = list_project_folders(Path(own_path))
+            elif own_path and len(folder_name(own_uri)) <= 2 and not Path(own_path).is_dir():
+                subdirs = list_project_folders(Path(own_path).parent)
+            if not subdirs:
+                return own_uri
+
+        def project_uri(folder: Path) -> str:
+            return canonicalize_workspace_uri(folder.as_uri())
 
         # 3. Check title / preview for explicit markdown file links
-        m_links = re.findall(r"file:///([^\s\)\"'>]+)", combined_text)
-        for flink in m_links:
+        for flink in re.findall(r"file:///([^\s\)\"'>]+)", combined_text):
             canon = canonicalize_workspace_uri("file:///" + flink)
-            clean = canon.rstrip("/").lower()
-            if canon and not (clean.endswith("google_antigravity_projects") or clean.endswith("projects")):
-                sub_part = canon.rstrip("/").split("/")[-1].lower()
-                if sub_part in existing_subdirs:
-                    return canonicalize_workspace_uri(existing_subdirs[sub_part].as_uri())
-                elif "google_antigravity_projects" not in clean:
-                    return canon
+            folder = Path(uri_to_path(canon))
+            if not is_projects_root(canon) and folder != folder.parent and folder.is_dir():
+                return canon
 
         # Conversations created outside of project without workspaces or explicit file links stay outside-of-project
         if not uris:
@@ -413,65 +406,48 @@ class Migrator:
         if not tpath.exists():
             tpath = self.paths.ide_brain / cid / ".system_generated" / "logs" / "transcript.jsonl"
         if tpath.exists():
+            base = next(iter(subdirs.values())).parent.as_posix().rstrip("/").lower() + "/"
+            for mentioned in self._transcript_paths(tpath):
+                path = uri_to_path(mentioned).replace("\\", "/").lower()
+                if path.startswith(base):
+                    folder = subdirs.get(path[len(base):].split("/")[0])
+                    if folder:
+                        return project_uri(folder)
+
+        # 5. Check keywords in title against project folders
+        best_folder = None
+        best_score = 0
+        for folder in subdirs.values():
+            score = self._score_project_match(folder.name, combined_text)
+            # A short name such as "ui" is part of many unrelated words.
+            if score > best_score and score >= 60 and len(folder.name) >= 4:
+                best_score = score
+                best_folder = folder
+        return project_uri(best_folder) if best_folder else own_uri
+
+    def _transcript_paths(self, tpath: Path) -> List[str]:
+        """Collects paths from user mentions (@[path]) and tool calls in the first steps of a transcript."""
+        found = []
+        try:
+            with open(tpath, "r", encoding="utf-8", errors="replace") as f:
+                lines = list(itertools.islice(f, 60))
+        except OSError as e:
+            self._note(self.warnings, f"Could not read {tpath}: {e}")
+            return []
+        for line in lines:
             try:
-                with open(tpath, "r", encoding="utf-8") as f:
-                    for i in range(60):
-                        line = f.readline()
-                        if not line:
-                            break
-                        try:
-                            step_data = json.loads(line)
-                        except Exception:
-                            continue
-
-                        # Check user prompt mentions (e.g. @[path])
-                        content = step_data.get("content", "")
-                        if "@[" in content:
-                            at_matches = re.findall(r"@\[([^\]]+)\]", content)
-                            for at_p in at_matches:
-                                at_canon = canonicalize_workspace_uri(at_p)
-                                at_sub = at_canon.rstrip("/").split("/")[-1].lower()
-                                if at_sub in existing_subdirs:
-                                    return canonicalize_workspace_uri(existing_subdirs[at_sub].as_uri())
-
-                        # Check tool calls
-                        for tc in step_data.get("tool_calls", []):
-                            args = tc.get("args", {})
-                            for arg_key in ["Cwd", "AbsolutePath", "TargetFile", "DirectoryPath"]:
-                                val = args.get(arg_key, "")
-                                if isinstance(val, str) and "Google_Antigravity_Projects" in val:
-                                    val_canon = canonicalize_workspace_uri(val)
-                                    val_clean = val_canon.rstrip("/").lower()
-                                    for sub_name, sub_path in existing_subdirs.items():
-                                        if f"google_antigravity_projects/{sub_name}" in val_clean:
-                                            return canonicalize_workspace_uri(sub_path.as_uri())
-            except Exception:
-                pass
-
-        # 5. Check keywords in title against project folders ONLY if conversation has an existing workspace URI
-        if uris:
-            best_folder = None
-            best_folder_score = 0
-            for sub_name, sub_path in existing_subdirs.items():
-                score = self._score_project_match(sub_path.name, combined_text)
-                if score > best_folder_score and score >= 60:
-                    best_folder_score = score
-                    best_folder = sub_path
-            if best_folder:
-                return canonicalize_workspace_uri(best_folder.as_uri())
-
-        # 6. Fallback to existing single URI if available (normalized)
-        if len(uris) == 1:
-            raw_u = re.sub(r"/+\.?$", "", uris[0])
-            canon = canonicalize_workspace_uri(raw_u)
-            sub_part = canon.rstrip("/").split("/")[-1].lower()
-            if sub_part in existing_subdirs:
-                return canonicalize_workspace_uri(existing_subdirs[sub_part].as_uri())
-            if "google_antigravity_projects" in canon.lower():
-                return "file:///f:/Projects/Google_Antigravity_Projects"
-            return canon
-
-        return ""
+                step = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(step, dict):
+                continue
+            if isinstance(step.get("content"), str):
+                found += re.findall(r"@\[([^\]]+)\]", step["content"])
+            for call in step.get("tool_calls") or []:
+                args = call.get("args") if isinstance(call, dict) else None
+                if isinstance(args, dict):
+                    found += [args.get(key) for key in ("Cwd", "AbsolutePath", "TargetFile", "DirectoryPath")]
+        return [p for p in found if isinstance(p, str)]
 
     def _promote_projects_in_ag2(self, dry_run: bool = False) -> Dict[str, int]:
         """
@@ -488,11 +464,19 @@ class Migrator:
         cur.execute("SELECT conversation_id, title, preview, workspace_uris, project_id, raw_summary FROM conversation_summaries")
         all_convs = cur.fetchall()
 
-        # 1. Detect canonical workspaces for all conversations
+        # A project that is stored only in the summary is as authoritative as the one in the row.
+        assigned_pids = {}
+        for cid, title, preview, ws_json, pid, raw in all_convs:
+            for candidate in (pid, get_cascade_metadata_project_id(raw)):
+                if candidate and candidate != "outside-of-project":
+                    assigned_pids[cid] = candidate
+                    break
+
+        # 1. Detect canonical workspaces for conversations without a project
         detected_ws_map = {}
         for cid, title, preview, ws_json, pid, raw in all_convs:
-            uris = parse_uris(ws_json)
-            detected_ws_map[cid] = self._detect_conversation_workspace(cid, title or "", preview or "", uris)
+            if cid not in assigned_pids:
+                detected_ws_map[cid] = self._detect_conversation_workspace(cid, title or "", preview or "", parse_uris(ws_json))
 
         # 2. Establish project IDs (map each canonical workspace to a unique project ID)
         ws_to_pid = {}
@@ -500,7 +484,7 @@ class Migrator:
 
         # A. Read authoritative existing project JSON files from ~/.gemini/config/projects
         if self.paths.config_projects_dir.exists():
-            for pfile in self.paths.config_projects_dir.glob("*.json"):
+            for pfile in sorted(self.paths.config_projects_dir.glob("*.json")):
                 if pfile.name == "outside-of-project.json":
                     continue
                 try:
@@ -533,16 +517,18 @@ class Migrator:
 
                     if uri and p_id:
                         canon = canonicalize_workspace_uri(uri)
-                        ws_to_pid[canon] = p_id
+                        ws_to_pid.setdefault(canon, p_id)
                         claimed_pids.add(p_id)
                 except Exception:
                     pass
 
         # B. Preserve established native 2.0 projects from database without collision
         for cid, title, preview, ws_json, pid, raw in all_convs:
-            if pid and pid != "outside-of-project":
-                ws = detected_ws_map[cid]
-                if ws and pid not in claimed_pids and ws not in ws_to_pid:
+            uris = parse_uris(ws_json)
+            if cid in assigned_pids and len(uris) == 1:
+                pid = assigned_pids[cid]
+                ws = canonicalize_workspace_uri(uris[0])
+                if pid not in claimed_pids and ws not in ws_to_pid:
                     ws_to_pid[ws] = pid
                     claimed_pids.add(pid)
 
@@ -550,11 +536,10 @@ class Migrator:
         newly_promoted = {}
         for cid, ws in detected_ws_map.items():
             if ws and ws not in ws_to_pid:
-                assigned_pid = str(uuid.uuid5(uuid.NAMESPACE_URL, ws))
+                assigned_pid = str(uuid.uuid5(uuid.NAMESPACE_URL, urllib.parse.unquote(ws)))
                 ws_to_pid[ws] = assigned_pid
                 claimed_pids.add(assigned_pid)
-                basename = urllib.parse.unquote(ws.rstrip("/").split("/")[-1])
-                newly_promoted[ws] = (assigned_pid, basename)
+                newly_promoted[ws] = assigned_pid
 
         # D. Ensure all promoted projects have authoritative project config JSON files in ~/.gemini/config/projects/
         new_project_configs_created = 0
@@ -564,17 +549,14 @@ class Migrator:
                 for ws, pid_val in ws_to_pid.items():
                     if not ws or pid_val == "outside-of-project":
                         continue
-                    basename = urllib.parse.unquote(ws.rstrip("/").split("/")[-1])
+                    basename = folder_name(ws)
                     if len(basename) <= 1:
                         continue
                     pfile = self.paths.config_projects_dir / f"{pid_val}.json"
                     if not pfile.exists():
                         folder_uri = re.sub(r"^file:///([a-zA-Z]):/", r"file:///\1%3A/", ws)
-                        has_git = False
-                        if ws.startswith("file:///"):
-                            clean_fs = ws[8:]
-                            if len(clean_fs) >= 2 and clean_fs[1] == ':':
-                                has_git = (Path(clean_fs) / ".git").exists()
+                        fs_path = uri_to_path(ws)
+                        has_git = bool(fs_path) and (Path(fs_path) / ".git").exists()
 
                         res_item = {
                             "gitFolder": {
@@ -620,36 +602,37 @@ class Migrator:
 
         # Count conversations per project to prune any empty ghost projects
         conv_counts = defaultdict(int)
-        for cid, ws in detected_ws_map.items():
-            p = ws_to_pid.get(ws)
-            if p and p != "outside-of-project":
-                conv_counts[p] += 1
+        for pid_val in [*assigned_pids.values(), *(ws_to_pid[ws] for ws in detected_ws_map.values() if ws)]:
+            conv_counts[pid_val] += 1
 
         updated_order = [p for p in updated_order if conv_counts.get(p, 0) > 0]
 
         # 4. Update conversations
-        convs_updated = 0
+        convs_assigned = 0
         damaged = set()
         project_of_chat = {}
 
         for cid, title, preview, ws_json, pid, raw in all_convs:
-            canonical_ws = detected_ws_map[cid]
-            target_pid = ws_to_pid.get(canonical_ws, "outside-of-project") if canonical_ws else "outside-of-project"
-            new_ws_json = json.dumps([canonical_ws]) if canonical_ws else ""
+            uris = parse_uris(ws_json)
+            canonical_ws = detected_ws_map.get(cid, "")
+            is_workspace = lambda u: canonicalize_workspace_uri(u) == canonical_ws
+            new_pid = assigned_pids.get(cid) or (ws_to_pid[canonical_ws] if canonical_ws else "outside-of-project")
+            # Stored folders are kept. Only the address of a folder that moved is updated.
+            new_uris = [
+                canonical_ws if canonical_ws and is_workspace(u) and not same_uri_text(u, canonical_ws) else u for u in uris
+            ] or ([canonical_ws] if canonical_ws else [])
+            new_ws_json = ws_json if new_uris == uris else json.dumps(new_uris)
 
-            current_proto_pid = get_cascade_metadata_project_id(raw) if raw else None
-            current_proto_cid = get_cascade_metadata_conversation_id(raw) if raw else None
-
-            new_pid = target_pid
             new_title = preview if (not title and preview) else title
             try:
-                expected_raw = set_cascade_metadata_project_id(
+                raw_pid = get_cascade_metadata_project_id(raw)
+                new_raw = set_cascade_metadata_project_id(
                     raw,
-                    new_pid,
+                    "" if raw_pid and raw_pid != "outside-of-project" else new_pid,
                     title=new_title,
                     conversation_id=cid,
                     workspace_uri=canonical_ws,
-                    is_workspace=lambda u: canonicalize_workspace_uri(u) == canonical_ws
+                    is_workspace=is_workspace
                 ) if raw else raw
             except ValueError as e:
                 self._note(self.warnings, f"Skipped {cid}: its stored summary is damaged ({e}).")
@@ -658,16 +641,9 @@ class Migrator:
             if new_pid != "outside-of-project":
                 project_of_chat[cid] = new_pid
 
-            needs_pid = bool(pid != target_pid or current_proto_pid != target_pid)
-            needs_ws = bool(ws_json != new_ws_json)
-            needs_cid = bool(not current_proto_cid)
-            needs_title = bool(not title and preview)
-            needs_raw = bool(raw and expected_raw != raw)
-
-            if needs_pid or needs_ws or needs_cid or needs_title or needs_raw:
-                new_raw = expected_raw
-
-                convs_updated += 1
+            if (new_pid, new_ws_json, new_title, new_raw) != (pid, ws_json, title, raw):
+                if new_pid != pid and new_pid != "outside-of-project":
+                    convs_assigned += 1
 
                 if not dry_run:
                     cur.execute(
@@ -677,8 +653,8 @@ class Migrator:
                     if has_fts:
                         try:
                             cur.execute(
-                                "UPDATE conversations_fts SET project = ?, workspace = ?, title = ? WHERE conversation_id = ?",
-                                (new_pid, canonical_ws, new_title, cid)
+                                "UPDATE conversations_fts SET project = ?, workspace = coalesce(?, workspace), title = ? WHERE conversation_id = ?",
+                                (new_pid, canonical_ws or None, new_title, cid)
                             )
                         except sqlite3.Error as e:
                             self._note(self.errors, f"Search index not updated: {e}")
@@ -726,7 +702,7 @@ class Migrator:
 
         return {
             "new_projects": len(newly_promoted),
-            "convs_updated": convs_updated,
+            "convs_assigned": convs_assigned,
             "total_sidebar_projects": len(updated_order),
         }
 
