@@ -506,7 +506,8 @@ class Migrator:
 
                 # Looks for a moved folder first, so that a project keeps its ID on another drive.
                 canon = canonicalize_workspace_uri(uri)
-                if len(name) == 1 and is_missing_on_present_drive(canon):
+                in_use = p_id in assigned_pids.values() or canon in detected_ws_map.values()
+                if len(name) == 1 and not in_use and is_missing_on_present_drive(canon):
                     configured_pids.discard(pfile.stem)
                     if not dry_run:
                         self._set_aside_config(pfile)

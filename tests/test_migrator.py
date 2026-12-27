@@ -337,6 +337,7 @@ class TestMigrator(unittest.TestCase):
         absent_drive = "file:///b%3A/Work/r" if os.name == "nt" else "file:///q%3A/Work/r"
         configs = {
             "ghost": ("r", (root / "r").as_uri()),
+            "ghost-with-chat": ("n", (root / "n").as_uri()),
             "missing-folder": ("Deleted App", (root / "Deleted-App").as_uri()),
             "absent-drive": ("r", absent_drive),
             "renamed": ("Moved App", (root / "Moved_App").as_uri()),
@@ -351,6 +352,7 @@ class TestMigrator(unittest.TestCase):
         self.paths.ag2_app_storage.write_text(json.dumps({"projectsOrder": json.dumps(order)}), encoding="utf-8")
         with closing(sqlite3.connect(self.paths.ag2_conv_db)) as conn:
             conn.execute("UPDATE conversation_summaries SET workspace_uris = ?", (json.dumps([(root / "Moved-App").as_uri()]),))
+            conn.execute("INSERT INTO conversation_summaries (conversation_id, project_id) VALUES ('assigned', 'ghost-with-chat')")
             conn.commit()
 
         migrator = Migrator(paths=self.paths)
@@ -362,7 +364,7 @@ class TestMigrator(unittest.TestCase):
         self.assertEqual([p.name for p in migrator.backup_files[0].iterdir()], ["ghost.json"])
         self.assertEqual(result["new_projects_promoted"], 0)
         stored = json.loads(json.loads(self.paths.ag2_app_storage.read_text(encoding="utf-8"))["projectsOrder"])
-        self.assertEqual(stored, ["no-folder", "missing-folder", "unreadable", "renamed"])
+        self.assertEqual(stored, ["no-folder", "missing-folder", "unreadable", "ghost-with-chat", "renamed"])
 
     def test_project_config_json_generation(self):
         migrator = Migrator(paths=self.paths)

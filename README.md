@@ -71,7 +71,7 @@ All directions copy missing chats only. When you continue a chat in one applicat
 - Derives stable, deterministic `UUIDv5` identifiers from folder paths, ensuring repeated migrations never duplicate projects.
 - Injects the `project_id` into Protobuf Field 18 of conversation summary blobs and updates `projectsOrder` in `app_storage.json`.
 - Validates candidate subprojects against physical directories on disk, preventing name truncation.
-- Removes ghost projects: a config with a one-character name whose folder is missing on an available drive moves to `~/.gemini/config/projects.backup_YYYYMMDD_HHMMSS/`. All other configs stay. The sidebar order loses only entries that have neither a config file nor chats.
+- Removes ghost projects: a config that has a one-character name, no chats, and a folder that is missing on an available drive moves to `~/.gemini/config/projects.backup_YYYYMMDD_HHMMSS/`. All other configs stay. The sidebar order loses only entries that have neither a config file nor chats.
 - Preserves workspace-free conversations strictly under "outside of project", ensuring general chat history remains intact.
 - Assigns only chats that have no project. A chat that already belongs to a project keeps it, and every chat keeps its list of folders.
 
